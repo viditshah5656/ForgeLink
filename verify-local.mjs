@@ -9,7 +9,7 @@ const base = process.argv[2] || "http://localhost:24024";
 const resource = `${base}/mcp`;
 const result = {};
 const serverInfoHasForgeLinkBranding = (info) =>
-  info?.name === "local-coding-files" &&
+  info?.name === "ForgeLink" &&
   info?.title === "ForgeLink" &&
   Array.isArray(info?.icons) &&
   info.icons.some((icon) => icon?.mimeType === "image/png" && String(icon?.src || "").startsWith("data:image/png;base64,"));
@@ -99,7 +99,7 @@ if (process.argv.includes("--no-auth")) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "local-verifier", version: "1.0.0" } } }),
   });
   const noAuthInstructions = initResponse.body?.result?.instructions;
-  const noAuthInstructionFragments = ["FORGELINK UNIVERSAL INTERACTION CONTRACT", "Whenever ANY ForgeLink MCP tool is involved", "ONE FORGELINK CALL PER VISIBLE BRIDGE", "authorization is consumed", "STOP the execution turn rather than calling another ForgeLink tool", "Never issue back-to-back ForgeLink tool calls", "VISIBLE PROGRESS FORMAT", "CANONICAL ARTIFACT LIFECYCLE", "primaryArtifactId", "presentation_artifact_update", "presentation_artifact_open", "Open app in tab", "Copy", "Download PDF", "system_control_status", "request_windows_control_access", "Full Terminal"];
+  const noAuthInstructionFragments = ["FORGELINK PROVIDER-NEUTRAL MCP GUIDE", "one shared MCP tool registry", "approved roots and the current local permission modes", "Never bypass an access denial", "MCP Apps and rich artifact viewers are host capabilities", "request_path_access", "Gemini Web"];
   if (initResponse.response.status !== 200 || typeof noAuthInstructions !== "string" || noAuthInstructionFragments.some((fragment) => !noAuthInstructions.toLowerCase().includes(fragment.toLowerCase()))) {
     throw new Error(`No-auth MCP initialization failed the interactive/artifact contract; missing: ${noAuthInstructionFragments.filter((fragment) => !noAuthInstructions?.toLowerCase().includes(fragment.toLowerCase())).join(", ")}`);
   }
@@ -110,7 +110,25 @@ if (process.argv.includes("--no-auth")) {
 const protectedMeta = await json(`${base}/.well-known/oauth-protected-resource`);
 result.protectedResource = { status: protectedMeta.response.status, resource: protectedMeta.body.resource };
 const authMeta = await json(`${base}/.well-known/oauth-authorization-server`);
-result.authorizationServer = { status: authMeta.response.status, pkce: authMeta.body.code_challenge_methods_supported, registration: Boolean(authMeta.body.registration_endpoint) };
+const authorizationScopes = Array.isArray(authMeta.body.scopes_supported) ? authMeta.body.scopes_supported : [];
+const authorizationGrants = Array.isArray(authMeta.body.grant_types_supported) ? authMeta.body.grant_types_supported : [];
+result.authorizationServer = {
+  status: authMeta.response.status,
+  pkce: authMeta.body.code_challenge_methods_supported,
+  registration: Boolean(authMeta.body.registration_endpoint),
+  offlineAccess: authorizationScopes.includes("offline_access"),
+  refreshTokenGrant: authorizationGrants.includes("refresh_token"),
+};
+if (protectedMeta.response.status !== 200 || authMeta.response.status !== 200
+  || !authMeta.body.code_challenge_methods_supported?.includes("S256")
+  || !authMeta.body.registration_endpoint
+  || !authorizationScopes.includes("files:read")
+  || !authorizationScopes.includes("files:write")
+  || !authorizationScopes.includes("offline_access")
+  || !authorizationGrants.includes("authorization_code")
+  || !authorizationGrants.includes("refresh_token")) {
+  throw new Error(`OAuth discovery is missing a required production capability: ${JSON.stringify(result.authorizationServer)}`);
+}
 
 const registration = await json(`${base}/register`, {
   method: "POST",
@@ -122,7 +140,7 @@ if (registration.response.status !== 201) throw new Error(`Registration failed: 
 const verifier = crypto.randomBytes(32).toString("base64url");
 const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
 const authorize = new URL(`${base}/authorize`);
-authorize.search = new URLSearchParams({ response_type: "code", client_id: registration.body.client_id, redirect_uri: "http://127.0.0.1:49152/callback", code_challenge: challenge, code_challenge_method: "S256", scope: "files:read files:write", state: "verification-state", resource }).toString();
+authorize.search = new URLSearchParams({ response_type: "code", client_id: registration.body.client_id, redirect_uri: "http://127.0.0.1:49152/callback", code_challenge: challenge, code_challenge_method: "S256", scope: "files:read files:write offline_access", state: "verification-state", resource }).toString();
 const loginPage = await fetch(authorize);
 const html = await loginPage.text();
 const pending = html.match(/name="pending" value="([^"]+)"/)?.[1];
@@ -134,13 +152,36 @@ const code = callback.searchParams.get("code");
 if (!code || callback.searchParams.get("state") !== "verification-state") throw new Error("Authorization approval did not return a valid code/state");
 
 const tokens = await json(`${base}/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", client_id: registration.body.client_id, code, code_verifier: verifier, redirect_uri: "http://127.0.0.1:49152/callback", resource }) });
-if (tokens.response.status !== 200 || !tokens.body.access_token) throw new Error(`Token exchange failed: ${JSON.stringify(tokens.body)}`);
+const issuedScopes = String(tokens.body.scope || "").split(/\s+/).filter(Boolean);
+if (tokens.response.status !== 200 || !tokens.body.access_token || !tokens.body.refresh_token
+  || !issuedScopes.includes("files:read") || !issuedScopes.includes("files:write") || !issuedScopes.includes("offline_access")) {
+  throw new Error(`Token exchange failed or did not grant durable OAuth scopes: ${JSON.stringify({ status: tokens.response.status, scope: tokens.body.scope, hasAccessToken: Boolean(tokens.body.access_token), hasRefreshToken: Boolean(tokens.body.refresh_token) })}`);
+}
+
+// Exercise token rotation just as an MCP client does when its one-hour access token expires.
+const refreshed = await json(`${base}/token`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ grant_type: "refresh_token", client_id: registration.body.client_id, refresh_token: tokens.body.refresh_token, resource }),
+});
+const refreshedScopes = String(refreshed.body.scope || "").split(/\s+/).filter(Boolean);
+if (refreshed.response.status !== 200 || !refreshed.body.access_token || !refreshed.body.refresh_token || !refreshedScopes.includes("offline_access")) {
+  throw new Error(`Refresh-token rotation failed: ${JSON.stringify({ status: refreshed.response.status, scope: refreshed.body.scope, hasAccessToken: Boolean(refreshed.body.access_token), hasRefreshToken: Boolean(refreshed.body.refresh_token) })}`);
+}
+tokens.body = refreshed.body;
+result.oauthSession = { authorizationCode: "ok", offlineAccess: true, refreshTokenRotation: "ok" };
 
 async function mcp(id, method, params = {}) {
   return json(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${tokens.body.access_token}`, accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
 }
 
-const initialized = await mcp(1, "initialize", { protocolVersion: "2025-06-18", capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } }, clientInfo: { name: "local-verifier", version: "1.0.0" } });
+const providerNeutralInitialized = await mcp("provider-neutral-init", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "Gemini Web verifier", version: "1.0.0" } });
+const providerNeutralInstructions = providerNeutralInitialized.body?.result?.instructions;
+const providerNeutralFragments = ["FORGELINK PROVIDER-NEUTRAL MCP GUIDE", "one shared MCP tool registry", "approved roots and the current local permission modes", "Never bypass an access denial", "MCP Apps and rich artifact viewers are host capabilities", "Connected Apps", "Custom apps"];
+if (providerNeutralInitialized.response.status !== 200 || typeof providerNeutralInstructions !== "string" || providerNeutralFragments.some((fragment) => !providerNeutralInstructions.toLowerCase().includes(fragment.toLowerCase()))) {
+  throw new Error(`MCP initialize did not return provider-neutral guidance: ${JSON.stringify(providerNeutralInitialized.body)}`);
+}
+const initialized = await mcp(1, "initialize", { protocolVersion: "2025-06-18", capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } }, clientInfo: { name: "ChatGPT Web verifier", version: "1.0.0" } });
 const mcpInstructions = initialized.body?.result?.instructions;
 const requiredInstructionFragments = ["FORGELINK UNIVERSAL INTERACTION CONTRACT", "Whenever ANY ForgeLink MCP tool is involved", "ONE FORGELINK CALL PER VISIBLE BRIDGE", "authorization is consumed", "STOP the execution turn rather than calling another ForgeLink tool", "Never issue back-to-back ForgeLink tool calls", "implement the outcome", "inspect_workspace", "get_git_status", "get_git_diff", "FORGELINK DEFAULT ENGINEERING MODE", "every task involving ForgeLink", "DEEP CODING AGENT CONTRACT", "ENGINEERING COMMUNICATION PROTOCOL", "DEFINE GOAL", "ARTIFACT CONTRACT", "ARTIFACT-FIRST PRESENTATION CONTRACT", "presentation_artifact_create", "presentation_artifact_validate", "rich-document-required", "WALKTHROUGH", "EVIDENCE AND CERTAINTY", "COMPLETION GATE", "MANDATORY TOOL INTERACTION LOOP", "BEFORE EVERY TOOL CALL OR LOGICAL PARALLEL TOOL BATCH", "IMMEDIATELY AFTER EVERY TOOL CALL OR LOGICAL PARALLEL TOOL BATCH", "next-action bridge", "Stay interactive with the user while working", "Explain next action", "Interpret result", "milestone checkpoint", "PROFESSIONAL VISIBLE PROGRESS FORMAT", "Pre-tool", "Post-tool", "CANONICAL ARTIFACT LIFECYCLE", "primaryArtifactId", "presentation_artifact_update", "Download PDF"];
 if (initialized.response.status !== 200 || typeof mcpInstructions !== "string" || requiredInstructionFragments.some((fragment) => !mcpInstructions.toLowerCase().includes(fragment.toLowerCase()))) {

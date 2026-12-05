@@ -22,6 +22,7 @@ for (const target of COMPATIBILITY_TARGETS) {
   const resolved = createBuildTarget({ platform: target.platform, arch: target.arch, root: process.cwd(), logoSource: branding.logoSource });
   rendererContracts.add(JSON.stringify(resolved.renderer));
   const hasWindowsScript = resolved.extraResource.some((item) => /(?:start-mcp|stop-previous-mcp)\.ps1$/i.test(item));
+  const hasBackendAssets = resolved.extraResource.some((item) => item === path.resolve(process.cwd(), 'dist-backend', 'assets'));
   const prebuildAvailable = fs.existsSync(path.join(nodePtyRoot, 'prebuilds', resolved.nativePty.key));
   const sourceBuildAvailable = fs.existsSync(path.join(nodePtyRoot, 'binding.gyp'));
 
@@ -30,6 +31,7 @@ for (const target of COMPATIBILITY_TARGETS) {
   expect(resolved.tunnelSource.includes(path.join('vendor', 'tunnel-client', resolved.key)), `${resolved.key}: tunnel path is not target-specific`);
   expect(path.basename(resolved.tunnelSource) === (target.platform === 'win32' ? 'tunnel-client.exe' : 'tunnel-client'), `${resolved.key}: wrong tunnel executable name`);
   expect(target.platform === 'win32' ? hasWindowsScript : !hasWindowsScript, `${resolved.key}: Windows-only PowerShell resource policy is wrong`);
+  expect(hasBackendAssets, `${resolved.key}: backend runtime chunks are not packaged with backend-entry.mjs`);
   expect(prebuildAvailable || sourceBuildAvailable, `${resolved.key}: node-pty has no prebuild and no native build source`);
 
   reports.push({

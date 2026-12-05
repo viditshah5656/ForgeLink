@@ -134,6 +134,10 @@ try {
     Set-Content -LiteralPath $CurrentUrlFile -Value $PublicUrl -Encoding ascii
     Write-Host "Public MCP URL: $PublicUrl/mcp" -ForegroundColor Green
     Write-Host "OAuth password is stored locally in $EnvFile" -ForegroundColor Yellow
+    if ($QuickPublic) {
+        # This path publishes HTTPS, so never inherit the local no-auth mode.
+        $env:NO_AUTH = "0"
+    }
     & node $ServerScript "--public-url=$PublicUrl"
 } finally {
     if ($Tunnel -and -not $Tunnel.HasExited) { & taskkill.exe /PID $Tunnel.Id /T /F | Out-Null }

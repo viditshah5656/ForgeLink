@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ChatGPTWebHost } from './llm-subagent-host.mjs';
+import { ChatGPTWebHost, WorkspaceAgentHost } from './llm-subagent-host.mjs';
 import { WebSubagentManager } from './web-subagent-manager.mjs';
 
 async function ready(manager, count) {
@@ -128,4 +128,87 @@ test('cancelling a host-managed worker cancels its independent context', async (
   assert.equal(manager.cancel(id).state, 'cancelled');
   for (let attempt = 0; attempt < 100 && !cancelled; attempt++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(cancelled.contextId, created.contextId);
+});
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    text: async () => JSON.stringify(body),
+  };
+}
+
+test('Workspace Agent host launches a role-specific ChatGPT conversation and retains no completed run locally', async () => {
+  const requests = [];
+  const host = new WorkspaceAgentHost({
+    accessToken: 'workspace-agent-access-token',
+    triggerIds: { default: 'agtch_default', builder: 'agtch_builder' },
+    pollIntervalMs: 1,
+    fetchFn: async (url, init) => {
+      requests.push({ url, init });
+      if (init.method === 'POST') return jsonResponse({
+        conversation_url: 'https://chatgpt.com/c/worker-builder', agent_trigger_run_id: 'apirun_builder',
+      }, 202);
+      return jsonResponse({ status: 'completed' });
+    },
+  });
+  const context = await host.createSubagent({
+    agentId: 'worker-123', groupId: 'goal-456', role: 'builder', objective: 'Implement the isolated feature.',
+    instructions: 'Work only in the assigned scope.', capabilityToken: 'a'.repeat(43),
+    tools: [{ name: 'fs_read' }, { name: 'fs_write' }], taskContext: { dependency: 'approved design' },
+  });
+  assert.equal(context.conversationKey, 'forgelink:goal-456:worker-123');
+  assert.equal(context.conversationUrl, 'https://chatgpt.com/c/worker-builder');
+  assert.match(requests[0].url, /workspace_agents\/agtch_builder\/trigger$/);
+  const launch = JSON.parse(requests[0].init.body);
+  assert.equal(launch.conversation_key, 'forgelink:goal-456:worker-123');
+  assert.match(launch.input, /capabilityToken is a{43}/);
+  assert.match(launch.input, /subagent_worker_finish/);
+  const result = await host.waitForSubagent(context);
+  assert.equal(result.status, 'incomplete');
+  assert.match(result.summary, /without a ForgeLink worker result/);
+  assert.equal(host.activeRuns().length, 0);
+});
+
+test('Workspace Agent workers accept only their own cloud-delivered capability and avoid persisted checkpoints', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'forgelink-workspace-agent-root-'));
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'forgelink-workspace-agent-state-'));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); await rm(dataDir, { recursive: true, force: true }); });
+  await writeFile(path.join(root, 'one.txt'), 'one\n');
+  await writeFile(path.join(root, 'two.txt'), 'two\n');
+  const workerTokens = new Map();
+  let sequence = 0;
+  const host = new WorkspaceAgentHost({
+    accessToken: 'workspace-agent-access-token', triggerId: 'agtch_workers', pollIntervalMs: 2, maxWaitMs: 10_000,
+    fetchFn: async (_url, init) => {
+      if (init.method === 'POST') {
+        const input = JSON.parse(init.body).input;
+        const workerId = input.match(/workerId is ([^\.\s]+)/)?.[1];
+        const token = input.match(/capabilityToken is ([A-Za-z0-9_-]{43})/)?.[1];
+        workerTokens.set(workerId, token);
+        sequence++;
+        return jsonResponse({ conversation_url: `https://chatgpt.com/c/worker-${sequence}`, agent_trigger_run_id: `apirun_${sequence}` }, 202);
+      }
+      return jsonResponse({ status: 'in_progress' });
+    },
+  });
+  const manager = new WebSubagentManager({ dataDir, host, concurrency: 2, persistCheckpoints: false });
+  const submitted = manager.submit([
+    { root, prompt: 'Read one.txt', role: 'researcher', readPaths: ['one.txt'] },
+    { root, prompt: 'Read two.txt', role: 'reviewer', readPaths: ['two.txt'] },
+  ], 'parallel-goal');
+  for (let attempt = 0; attempt < 200 && manager.liveWorkers().length !== 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 5));
+  const workers = manager.liveWorkers();
+  assert.equal(workers.length, 2);
+  assert.ok(workers.every((worker) => worker.conversationUrl?.startsWith('https://chatgpt.com/c/worker-')));
+  assert.equal(manager.stats().memoryOwner, 'chatgpt');
+  assert.equal(manager.stats().localStatePersistence, false);
+  await assert.rejects(manager.finishWebTask(submitted.agents[0].id, { summary: 'forged' }, { capabilityToken: 'b'.repeat(43) }), /Invalid worker capability/);
+  await Promise.all(submitted.agents.map((worker) => manager.finishWebTask(worker.id, {
+    status: 'completed', summary: `Finished ${worker.id}`, tests_run: ['node --test'], tests_passed: true,
+  }, { capabilityToken: workerTokens.get(worker.id) })));
+  const results = await Promise.all(submitted.agents.map((worker) => manager.wait(worker.id, 1000)));
+  assert.ok(results.every((worker) => worker.state === 'completed'), JSON.stringify(results));
+  await assert.rejects(import('node:fs/promises').then(({ readFile }) => readFile(path.join(dataDir, 'checkpoints', `${submitted.agents[0].id}.json`))), /ENOENT/);
 });

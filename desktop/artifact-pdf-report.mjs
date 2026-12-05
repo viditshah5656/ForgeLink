@@ -1,5 +1,22 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { jsPDF } from "jspdf";
 import { marked } from "marked";
+
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+function loadForgeLinkLogoDataUri() {
+  const candidates = [
+    path.resolve(moduleDir, "..", "logo.png"),
+    path.resolve(moduleDir, "..", "..", "logo.png"),
+    ...(process.env.MCP_ASSET_DIR ? [path.join(process.env.MCP_ASSET_DIR, "logo.png")] : []),
+  ];
+  for (const filename of candidates) {
+    try { if (fs.existsSync(filename)) return "data:image/png;base64," + fs.readFileSync(filename).toString("base64"); } catch {}
+  }
+  return "";
+}
+const FORGELINK_LOGO_DATA_URI = loadForgeLinkLogoDataUri();
 
 const clean = (v) => String(v ?? "").trim();
 const humanize = (v) => clean(v).replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase());
@@ -15,31 +32,33 @@ const textOf = (tokens = []) => tokens.map((t) => {
   return "";
 }).join("");
 
-function chartSpec(source) {
+export function parseReportChartSpec(source) {
   try {
-    const raw = JSON.parse(clean(source));
+    const sourceText = clean(source);
+    if (!sourceText || sourceText.length > 24_000) return null;
+    const raw = JSON.parse(sourceText);
     const type = ["bar", "line"].includes(clean(raw.type).toLowerCase()) ? clean(raw.type).toLowerCase() : null;
-    const labels = Array.isArray(raw.labels) ? raw.labels.map(clean).filter(Boolean).slice(0, 16) : [];
+    const labels = Array.isArray(raw.labels) ? raw.labels.map((value) => clean(value).slice(0, 52)).filter(Boolean).slice(0, 18) : [];
     let series = Array.isArray(raw.series) ? raw.series : [];
     if (!series.length && Array.isArray(raw.values)) {
       series = [{ name: clean(raw.label || "Value"), values: raw.values }];
     }
     series = series.slice(0, 4).map((s, i) => ({
-      name: clean(s?.name || ("Series " + (i + 1))),
+      name: clean(s?.name || ("Series " + (i + 1))).slice(0, 48),
       values: Array.isArray(s?.values) ? s.values.map(Number) : [],
     }));
     const count = Math.min(labels.length, ...series.map((s) => s.values.length));
     if (!type || !series.length || count < 2) return null;
     series = series.map((s) => ({ ...s, values: s.values.slice(0, count) }));
-    if (series.some((s) => s.values.some((v) => !Number.isFinite(v)))) return null;
+    if (series.some((s) => s.values.some((v) => !Number.isFinite(v) || Math.abs(v) > 1e15))) return null;
     const values = series.flatMap((s) => s.values);
     let min = Math.min(0, ...values);
     let max = Math.max(0, ...values);
     if (min === max) max = min + 1;
     return {
       type,
-      title: clean(raw.title || "Chart"),
-      description: clean(raw.description),
+      title: clean(raw.title || "Chart").slice(0, 120),
+      description: clean(raw.description).slice(0, 260),
       labels: labels.slice(0, count),
       series,
       min,
@@ -108,7 +127,6 @@ export async function generateArtifactReportPdf({ artifact, resolveImage }) {
   const preparedBy = mv("preparedBy", "author", "student", "owner");
   const preparedFor = mv("preparedFor", "institution", "organization", "company", "college", "university");
   const department = mv("department", "program", "branch");
-  const revision = String(artifact?.revisions || 1);
   const date = new Date(d.generatedAt || artifact?.updatedAt || Date.now())
     .toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
 
@@ -164,18 +182,19 @@ export async function generateArtifactReportPdf({ artifact, resolveImage }) {
     ["Project", project],
     ["Document", reportType],
     ["Purpose", purpose],
-    ["Revision", revision],
     ["Date", date],
   ];
   if (preparedBy) rows.push(["Prepared by", preparedBy]);
   if (preparedFor) rows.push(["Prepared for", preparedFor]);
   if (department) rows.push(["Department", department]);
 
-  let coverLogo = null;
+  // Brand every exported report automatically, with a supplied document logo taking precedence.
+  let coverLogo = FORGELINK_LOGO_DATA_URI ? { dataUrl: FORGELINK_LOGO_DATA_URI, fileType: "PNG" } : null;
   const logoAsset = (d.assets || []).find((a) => roleFor(a) === "logo");
   if (logoAsset && resolveImage) {
     try {
-      coverLogo = await resolveImage("asset:" + logoAsset.id, { asset: logoAsset });
+      const resolvedLogo = await resolveImage("asset:" + logoAsset.id, { asset: logoAsset });
+      if (resolvedLogo?.dataUrl) coverLogo = resolvedLogo;
     } catch {}
   }
 
@@ -256,7 +275,7 @@ export async function generateArtifactReportPdf({ artifact, resolveImage }) {
   });
 
   set(7.3, "normal", C.subtle);
-  doc.text(project + "  •  Revision " + revision, M, H - 11);
+  doc.text(project, M, H - 11);
   doc.text(date, W - M, H - 11, { align: "right" });
 
   const headingCount = tokens.filter((t) =>
@@ -446,7 +465,7 @@ export async function generateArtifactReportPdf({ artifact, resolveImage }) {
   };
 
   const chart = (src) => {
-    const s = chartSpec(src);
+    const s = parseReportChartSpec(src);
     if (!s) {
       codePanel(src, "chart");
       return;
@@ -767,7 +786,7 @@ export async function generateArtifactReportPdf({ artifact, resolveImage }) {
   doc.text("END OF REPORT", M, y);
 
   set(7.5, "normal", C.subtle);
-  doc.text("Revision " + revision + "  •  " + date, W - M, y, { align: "right" });
+  doc.text(date, W - M, y, { align: "right" });
 
   const finalPage = page();
   const bodyPages = finalPage - bodyStart + 1;
@@ -841,7 +860,7 @@ export async function generateArtifactReportPdf({ artifact, resolveImage }) {
     doc.line(M, H - 15, W - M, H - 15);
 
     set(7, "normal", C.subtle);
-    doc.text("Revision " + revision + "  •  " + date, M, H - 9);
+    doc.text(date, M, H - 9);
     doc.text("Page " + bodyPage + " of " + bodyPages, W - M, H - 9, { align: "right" });
   }
 

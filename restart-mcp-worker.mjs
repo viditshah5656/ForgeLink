@@ -20,6 +20,13 @@ const statusFile = path.resolve(args.get("status-file") || path.join(root, ".bac
 const timeoutMs = Math.max(5_000, Math.min(120_000, Number(args.get("timeout-ms") || "60_000")));
 const publicUrl = args.get("public-url") || `http://localhost:${port}`;
 const noAuth = ["1", "true"].includes(String(args.get("no-auth") || "").toLowerCase());
+const managedConnectorStatusFile = (() => {
+  const configured = String(process.env.FORGELINK_MANAGED_CONNECTOR_STATUS_FILE || "").trim();
+  const dataDir = String(process.env.MCP_DATA_DIR || "").trim();
+  if (!configured || !dataDir) return null;
+  const expected = path.join(path.resolve(dataDir), "status.json");
+  return path.resolve(configured) === expected ? expected : null;
+})();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -56,6 +63,26 @@ async function writeStatus(status, extra = {}) {
     await fs.rename(tmp, statusFile);
   } catch {
     try { await fs.writeFile(statusFile, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 }); } catch {}
+  }
+}
+
+async function refreshManagedConnectorStatus(newPid) {
+  if (!managedConnectorStatusFile) return;
+  try {
+    const current = JSON.parse(await fs.readFile(managedConnectorStatusFile, "utf8"));
+    if (current?.oauthVerified !== true || Number(current?.port) !== port) return;
+    const next = {
+      ...current,
+      serverPid: newPid,
+      serverStartedAtUtc: new Date().toISOString(),
+      serverPath: serverScript,
+      oauthVerified: true,
+    };
+    const temporary = managedConnectorStatusFile + ".tmp-" + process.pid;
+    await fs.writeFile(temporary, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+    await fs.rename(temporary, managedConnectorStatusFile);
+  } catch {
+    // The backend is healthy even if optional desktop status refresh fails.
   }
 }
 
@@ -233,6 +260,7 @@ async function main() {
   // Deep verification: make sure tools are answering over the MCP endpoint
   const mcpCheck = await verifyMcpTools(port, Date.now() + 15000);
   const tunnelStatus = await probeTunnels();
+  await refreshManagedConnectorStatus(child.pid);
 
   await writeStatus("ready", {
     oldPid: parentPid,

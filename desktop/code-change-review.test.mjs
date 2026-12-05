@@ -62,6 +62,25 @@ test('code review counts only the transaction snapshots, including added and del
   }
 });
 
+test('code review ignores malformed host Git config overrides only in its private diff subprocess', async () => {
+  const workspace=await fs.mkdtemp(path.join(os.tmpdir(),'forgelink-review-git-env-'));
+  const filename=path.join(workspace,'sample.txt');
+  const record={id:'00000000-0000-4000-8000-000000000000',workspace,status:'previewed',paths:[filename],
+    before:{[filename]:snapshot('old\n')},after:{[filename]:snapshot('new\n')}};
+  const previous=process.env.GIT_CONFIG_COUNT;
+  try{
+    process.env.GIT_CONFIG_COUNT='10';
+    const summary=await buildTransactionEditSummary(record);
+    assert.equal(summary.exact,true);
+    assert.equal(summary.addedLines,1);
+    assert.equal(summary.removedLines,1);
+    assert.equal(process.env.GIT_CONFIG_COUNT,'10');
+  }finally{
+    if(previous===undefined)delete process.env.GIT_CONFIG_COUNT;else process.env.GIT_CONFIG_COUNT=previous;
+    await fs.rm(workspace,{recursive:true,force:true});
+  }
+});
+
 test('workflow review uses one card with unique files and exact totals from every operation', () => {
   const common = { workspace: '/project', status: 'committed', truncated: false };
   const file = (filename, addedLines, removedLines) => ({ path: filename, status: 'modified', addedLines, removedLines, binary: false, hunks: [{ header: '@@', lines: [{ type: 'add', text: 'change' }] }] });

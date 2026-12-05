@@ -34,9 +34,16 @@ async function materializeState(root, relative, state) {
 }
 
 function gitDiff(gitCommand, cwd, flags, outputLimit) {
+  // A host (for example, a coding agent) can inject incomplete per-process Git
+  // overrides. This --no-index diff reads only two temporary snapshot folders,
+  // so it does not require or inherit those host configuration entries.
+  const env={...process.env};
+  for(const name of Object.keys(env)){
+    if(/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/.test(name))delete env[name];
+  }
   return new Promise((resolve, reject) => {
     const args = ['-c', 'core.quotepath=false', '--no-pager', 'diff', '--no-index', '--no-ext-diff', '--no-textconv', '--find-renames', ...flags, '--', 'before', 'after'];
-    const child = spawn(gitCommand, args, { cwd, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(gitCommand, args, { cwd, env, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks = [];
     let outputBytes = 0;
     let truncated = false;

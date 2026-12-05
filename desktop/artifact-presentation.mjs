@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { scanArtifactSecrets } from './artifact-secret-scan.mjs';
 
 export const ARTIFACT_SCHEMA_VERSION = 1;
 export const ARTIFACT_TYPES = Object.freeze(['technical-report','implementation-plan','verification-report','architecture-spec','walkthrough','research-report','diagnostic-report','comparison-report','runbook','generic-document']);
@@ -15,13 +16,9 @@ const MAX_VERIFICATION = 500;
 const MAX_ASSETS = 64;
 const MAX_ARTIFACTS = 500;
 const MAX_PERSISTED_BYTES = 32 * 1024 * 1024;
-const SECRET_PATTERNS = [
-  /(?:api[_-]?key|access[_-]?token|secret|password|passwd|client[_-]?secret)\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{12,}/gi,
-  /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/gi,
-  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
-  /\bsk-[A-Za-z0-9]{20,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{15,}\b/g,
-];
+const MAX_REVISION_HISTORY = 10;
+const MAX_REVISION_SNAPSHOTS = 64;
+const MAX_REVISION_SNAPSHOT_BYTES = 512 * 1024;
 const clone = (value) => structuredClone(value);
 function text(value, name, max = 100000, allowEmpty = false) {
   if (typeof value !== 'string' || value.length > max || value.includes('\0') || (!allowEmpty && !value.trim())) throw new TypeError(name + ' must be a ' + (allowEmpty ? '' : 'nonempty ') + 'string of at most ' + max + ' characters');
@@ -34,7 +31,7 @@ function array(value, name, max) {
 function normalizeBlock(block, index) {
   if (!block || typeof block !== 'object' || Array.isArray(block)) throw new TypeError('blocks[' + index + '] must be an object');
   const type = text(block.type, 'blocks[' + index + '].type', 40);
-  const allowed = new Set(['paragraph','heading','bullets','table','code','callout','quote','evidence','divider']);
+  const allowed = new Set(['paragraph','heading','bullets','table','code','callout','quote','evidence','divider','video']);
   if (!allowed.has(type)) throw new TypeError('Unsupported block type: ' + type);
   const result = { type };
   if (block.text !== undefined) result.text = text(block.text, 'blocks[' + index + '].text', 20000, true);
@@ -68,9 +65,12 @@ function normalizeAsset(item, index) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) throw new TypeError('assets[' + index + '] must be an object');
   const id = text(item.id || 'asset-' + (index + 1), 'assets[' + index + '].id', 128);
   const type = item.type || 'image';
-  if (type !== 'image') throw new TypeError('assets[' + index + '].type must be image');
+  if (!['image', 'video'].includes(type)) throw new TypeError('assets[' + index + '].type must be image or video');
   const source = item.source && typeof item.source === 'object' && !Array.isArray(item.source) ? item.source : {};
   if (source.kind !== 'approved-local-file') throw new TypeError('assets[' + index + '].source.kind must be approved-local-file');
+  const allowedRoles = type === 'video'
+    ? ['demo', 'marketing', 'walkthrough', 'generic']
+    : ['logo', 'screenshot', 'diagram', 'photo', 'generic'];
   return {
     id,
     type,
@@ -78,8 +78,8 @@ function normalizeAsset(item, index) {
     title: item.title ? text(item.title, 'assets[' + index + '].title', 500) : '',
     placement: item.placement ? text(item.placement, 'assets[' + index + '].placement', 40) : 'inline',
     role: (() => {
-      const candidate = item.role ? text(item.role, 'assets[' + index + '].role', 40).toLowerCase() : (item.placement === 'hero' ? 'logo' : 'generic');
-      if (!['logo','screenshot','diagram','photo','generic'].includes(candidate)) throw new TypeError('assets[' + index + '].role is invalid');
+      const candidate = item.role ? text(item.role, 'assets[' + index + '].role', 40).toLowerCase() : (type === 'image' && item.placement === 'hero' ? 'logo' : 'generic');
+      if (!allowedRoles.includes(candidate)) throw new TypeError('assets[' + index + '].role is invalid for ' + type);
       return candidate;
     })(),
     source: {
@@ -88,8 +88,13 @@ function normalizeAsset(item, index) {
     },
   };
 }
-function collectStrings(value, output = []) { if (typeof value === 'string') output.push(value); else if (Array.isArray(value)) for (const item of value) collectStrings(item, output); else if (value && typeof value === 'object') for (const item of Object.values(value)) collectStrings(item, output); return output; }
-function secretFindings(value) { const joined = collectStrings(value).join('\n'); const findings = []; for (const pattern of SECRET_PATTERNS) { pattern.lastIndex = 0; if (pattern.test(joined)) findings.push(pattern.source); } return findings; }
+function videoAssetReference(block) {
+  if (!block || block.type !== 'video') return null;
+  const content = block.content && typeof block.content === 'object' && !Array.isArray(block.content) ? block.content : {};
+  const raw = typeof content.src === 'string' ? content.src.trim() : typeof block.text === 'string' ? block.text.trim() : '';
+  const match = raw.match(/^asset:([A-Za-z0-9._:-]+)$/);
+  return match ? match[1] : null;
+}
 function isCompletedImplementation(document) {
   if (!document || !['implementation-plan','walkthrough'].includes(document.type)) return false;
   const metadata = document.metadata && typeof document.metadata === 'object' ? document.metadata : {};
@@ -299,13 +304,26 @@ function validateDocument(document) {
   if (!Array.isArray(document.verification)) errors.push('Verification must be an array');
   if (!Array.isArray(document.assets)) errors.push('Assets must be an array');
   const assetIds = new Set();
+  const assetsById = new Map();
   for (const asset of document.assets || []) {
     if (assetIds.has(asset.id)) errors.push('Duplicate artifact asset id: ' + asset.id);
     assetIds.add(asset.id);
+    assetsById.set(asset.id, asset);
   }
   if (hasContent) {
     for (const match of document.content.matchAll(/\]\(asset:([A-Za-z0-9._:-]+)(?:\s+["'][^"']*["'])?\)/g)) {
       if (!assetIds.has(match[1])) errors.push('Markdown references missing artifact asset: ' + match[1]);
+    }
+  }
+  for (const section of document.sections || []) {
+    for (const block of section.blocks || []) {
+      if (block.type !== 'video') continue;
+      const assetId = videoAssetReference(block);
+      if (!assetId) {
+        errors.push('Video blocks must reference an approved video asset with content.src = asset:<id>');
+        continue;
+      }
+      if (assetsById.get(assetId)?.type !== 'video') errors.push('Video block references missing or non-video asset: ' + assetId);
     }
   }
   const presentationMode = document.presentationMode || (hasContent ? 'natural-document' : 'structured-dashboard');
@@ -331,7 +349,7 @@ function validateDocument(document) {
       errors.push('Completed implementation artifacts require at least one architecture, flowchart, diagram, Mermaid, or image visual block');
     }
   }
-  const secrets = secretFindings(document); if (secrets.length) errors.push('Potential secret material detected in artifact (' + secrets.length + ' pattern matches)');
+  const secrets = scanArtifactSecrets(document); if (secrets.length) errors.push('Potential secret material detected in artifact (' + secrets.length + ' pattern matches)');
   return [...new Set(errors)];
 }
 export function createArtifactDocument(input = {}) {
@@ -378,16 +396,174 @@ export function createArtifactDocument(input = {}) {
   if (errors.length) throw new Error('Artifact validation failed: ' + errors.join('; '));
   return document;
 }
-export function validateArtifactDocument(document) { const errors = validateDocument(document); return { valid: errors.length === 0, errors, secretPatterns: secretFindings(document) }; }
+export function validateArtifactDocument(document) { const errors = validateDocument(document); return { valid: errors.length === 0, errors, secretPatterns: scanArtifactSecrets(document) }; }
 
 export class ArtifactPresentationRuntime {
-  constructor({ dataDir } = {}) { if (typeof dataDir !== 'string' || !dataDir.trim()) throw new TypeError('dataDir is required'); this.dataDir = path.resolve(dataDir); this.directory = this.dataDir; this.file = path.join(this.directory, 'index.json'); this.items = new Map(); this.persistChain = Promise.resolve(); this.ready = this._load(); }
-  async _load() { await fs.mkdir(this.directory, { recursive: true }); try { const stat = await fs.stat(this.file); if (stat.size > MAX_PERSISTED_BYTES) throw new Error('Artifact index exceeds the 32 MiB safety limit'); const stored = JSON.parse(await fs.readFile(this.file, 'utf8')); if (stored?.version !== 1 || !Array.isArray(stored.artifacts)) throw new Error('Unsupported artifact index format'); for (const item of stored.artifacts.slice(-MAX_ARTIFACTS)) if (item?.id && item.document) this.items.set(item.id, item); } catch (error) { if (error?.code !== 'ENOENT') throw new Error('Could not load presentation artifacts: ' + error.message); } }
+  constructor({ dataDir } = {}) {
+    if (typeof dataDir !== 'string' || !dataDir.trim()) throw new TypeError('dataDir is required');
+    this.dataDir = path.resolve(dataDir);
+    this.directory = this.dataDir;
+    this.file = path.join(this.directory, 'index.json');
+    this.revisionDirectory = path.join(this.directory, 'revisions');
+    this.items = new Map();
+    this.persistChain = Promise.resolve();
+    this.ready = this._load();
+  }
+  async _load() {
+    await fs.mkdir(this.directory, { recursive: true });
+    await fs.mkdir(this.revisionDirectory, { recursive: true, mode: 0o700 });
+    try {
+      const stat = await fs.stat(this.file);
+      if (stat.size > MAX_PERSISTED_BYTES) throw new Error('Artifact index exceeds the 32 MiB safety limit');
+      const stored = JSON.parse(await fs.readFile(this.file, 'utf8'));
+      if (stored?.version !== 1 || !Array.isArray(stored.artifacts)) throw new Error('Unsupported artifact index format');
+      for (const item of stored.artifacts.slice(-MAX_ARTIFACTS)) {
+        if (!item?.id || !item.document) continue;
+        this._ensureRevisionHistory(item);
+        this.items.set(item.id, item);
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw new Error('Could not load presentation artifacts: ' + error.message);
+    }
+  }
   async _persist() { this.persistChain = this.persistChain.then(async () => { const document = { version: 1, savedAt: new Date().toISOString(), artifacts: [...this.items.values()].slice(-MAX_ARTIFACTS) }; const encoded = JSON.stringify(document); if (Buffer.byteLength(encoded, 'utf8') > MAX_PERSISTED_BYTES) throw new Error('Presentation artifact index would exceed the 32 MiB safety limit'); const temp = this.file + '.' + process.pid + '.' + crypto.randomUUID() + '.tmp'; await fs.writeFile(temp, encoded, { mode: 0o600 }); try { await fs.rename(temp, this.file); } catch (error) { await fs.rm(temp, { force: true }).catch(() => {}); throw error; } }); return this.persistChain; }
-  async create(input = {}) { await this.ready; const document = createArtifactDocument(input); const now = new Date().toISOString(); const item = { id: 'artifact_' + crypto.randomUUID(), state: 'current', document, createdAt: now, updatedAt: now, revisions: 1 }; this.items.set(item.id, item); await this._persist(); return clone(item); }
+  async create(input = {}) {
+    await this.ready;
+    const document = createArtifactDocument(input);
+    const now = new Date().toISOString();
+    const item = {
+      id: 'artifact_' + crypto.randomUUID(), state: 'current', document,
+      createdAt: now, updatedAt: now, revisions: 1,
+      revisionHistory: [this._revisionEntry(1, document, now, false)],
+    };
+    this.items.set(item.id, item);
+    await this._persist();
+    return clone(item);
+  }
   get(id) { const item = this.items.get(id); if (!item) throw new Error('Presentation artifact not found: ' + id); return clone(item); }
+  async getRevision(id, revision) {
+    await this.ready;
+    const item = this.items.get(id);
+    if (!item) throw new Error('Presentation artifact not found: ' + id);
+    if (!Number.isInteger(revision) || revision < 1 || revision > item.revisions) throw new Error('Artifact revision number is invalid.');
+    if (revision === item.revisions) {
+      return { id, revision, updatedAt: item.updatedAt, title: item.document.title, current: true, document: clone(item.document) };
+    }
+    const entry = (item.revisionHistory || []).find((candidate) => candidate.revision === revision);
+    if (!entry || entry.hasSnapshot !== true) throw new Error('This historical snapshot is no longer available.');
+    const encoded = await fs.readFile(this._revisionPath(id, revision), 'utf8');
+    const expectedHash = crypto.createHash('sha256').update(encoded).digest('hex');
+    if (expectedHash !== entry.sha256) throw new Error('Artifact revision snapshot failed its integrity check.');
+    const document = JSON.parse(encoded);
+    return { id, revision, updatedAt: entry.updatedAt, title: entry.title || document.title, current: false, document };
+  }
+  _revisionPath(id, revision) {
+    if (typeof id !== 'string' || !/^artifact_[a-f0-9-]{36}$/i.test(id)) throw new TypeError('Artifact ID is invalid.');
+    if (!Number.isInteger(revision) || revision < 1) throw new TypeError('Artifact revision number is invalid.');
+    return path.join(this.revisionDirectory, id, String(revision) + '.json');
+  }
+  _revisionEntry(revision, document, updatedAt, hasSnapshot) {
+    const encoded = JSON.stringify(document);
+    return {
+      revision,
+      updatedAt,
+      title: String(document?.title || 'Artifact').slice(0, 500),
+      summary: String(document?.summary || '').slice(0, 180),
+      sha256: crypto.createHash('sha256').update(encoded).digest('hex'),
+      hasSnapshot: Boolean(hasSnapshot),
+    };
+  }
+  _ensureRevisionHistory(item) {
+    const revision = Number.isInteger(item.revisions) && item.revisions > 0 ? item.revisions : 1;
+    item.revisions = revision;
+    if (!Array.isArray(item.revisionHistory) || !item.revisionHistory.length) {
+      item.revisionHistory = [this._revisionEntry(revision, item.document, item.updatedAt || item.createdAt || new Date().toISOString(), false)];
+      return;
+    }
+    item.revisionHistory = item.revisionHistory
+      .filter((entry) => Number.isInteger(entry?.revision) && entry.revision > 0 && typeof entry.updatedAt === 'string')
+      .sort((left, right) => left.revision - right.revision)
+      .slice(-MAX_REVISION_HISTORY);
+    if (!item.revisionHistory.some((entry) => entry.revision === revision)) {
+      item.revisionHistory.push(this._revisionEntry(revision, item.document, item.updatedAt || item.createdAt || new Date().toISOString(), false));
+      item.revisionHistory = item.revisionHistory.slice(-MAX_REVISION_HISTORY);
+    }
+  }
+  async _writeRevisionSnapshot(id, revision, encoded) {
+    const target = this._revisionPath(id, revision);
+    const directory = path.dirname(target);
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const temporary = target + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      await fs.writeFile(temporary, encoded, { mode: 0o600, flag: 'wx' });
+      await fs.rename(temporary, target);
+    } catch (error) {
+      await fs.rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+  _enforceRevisionRetention() {
+    const cleanup = [];
+    for (const item of this.items.values()) {
+      this._ensureRevisionHistory(item);
+      if (item.revisionHistory.length > MAX_REVISION_HISTORY) {
+        const dropped = item.revisionHistory.splice(0, item.revisionHistory.length - MAX_REVISION_HISTORY);
+        for (const entry of dropped) if (entry.hasSnapshot) cleanup.push(this._revisionPath(item.id, entry.revision));
+      }
+    }
+    const snapshots = [];
+    for (const item of this.items.values()) {
+      for (const entry of item.revisionHistory || []) {
+        if (entry.hasSnapshot) snapshots.push({ item, entry });
+      }
+    }
+    snapshots.sort((left, right) => Date.parse(left.entry.updatedAt) - Date.parse(right.entry.updatedAt));
+    while (snapshots.length > MAX_REVISION_SNAPSHOTS) {
+      const oldest = snapshots.shift();
+      oldest.entry.hasSnapshot = false;
+      cleanup.push(this._revisionPath(oldest.item.id, oldest.entry.revision));
+    }
+    return [...new Set(cleanup)];
+  }
+  async _removeRevisionSnapshots(paths) {
+    await Promise.all(paths.map((target) => fs.rm(target, { force: true }).catch(() => {})));
+  }
   list({ type, state, limit = 50 } = {}) { return clone([...this.items.values()].reverse().filter((item) => (!type || item.document.type === type) && (!state || item.state === state)).slice(0, Math.max(1, Math.min(200, limit)))); }
-  async update(id, input = {}) { await this.ready; const current = this.items.get(id); if (!current) throw new Error('Presentation artifact not found: ' + id); const document = createArtifactDocument({ ...current.document, ...clone(input), schemaVersion: ARTIFACT_SCHEMA_VERSION }); const item = { ...current, state: 'current', document, updatedAt: new Date().toISOString(), revisions: current.revisions + 1 }; this.items.set(id, item); await this._persist(); return clone(item); }
+  async update(id, input = {}) {
+    await this.ready;
+    const current = this.items.get(id);
+    if (!current) throw new Error('Presentation artifact not found: ' + id);
+    this._ensureRevisionHistory(current);
+    const document = createArtifactDocument({ ...current.document, ...clone(input), schemaVersion: ARTIFACT_SCHEMA_VERSION });
+    const updatedAt = new Date().toISOString();
+    const currentRevision = Number.isInteger(current.revisions) && current.revisions > 0 ? current.revisions : 1;
+    const encodedSnapshot = JSON.stringify(current.document);
+    const snapshotFits = Buffer.byteLength(encodedSnapshot, 'utf8') <= MAX_REVISION_SNAPSHOT_BYTES;
+    if (snapshotFits) await this._writeRevisionSnapshot(id, currentRevision, encodedSnapshot);
+
+    const history = [...current.revisionHistory];
+    const currentEntry = this._revisionEntry(currentRevision, current.document, current.updatedAt || current.createdAt || updatedAt, snapshotFits);
+    const existingIndex = history.findIndex((entry) => entry.revision === currentRevision);
+    if (existingIndex >= 0) history[existingIndex] = currentEntry;
+    else history.push(currentEntry);
+
+    const nextRevision = currentRevision + 1;
+    const item = {
+      ...current,
+      state: 'current',
+      document,
+      updatedAt,
+      revisions: nextRevision,
+      revisionHistory: [...history, this._revisionEntry(nextRevision, document, updatedAt, false)]
+        .sort((left, right) => left.revision - right.revision)
+        .slice(-MAX_REVISION_HISTORY),
+    };
+    this.items.set(id, item);
+    const cleanupPaths = this._enforceRevisionRetention();
+    await this._persist();
+    await this._removeRevisionSnapshots(cleanupPaths);
+    return clone(item);
+  }
   validate(id) { const item = this.items.get(id); if (!item) throw new Error('Presentation artifact not found: ' + id); const result = validateArtifactDocument(item.document); return { id, ...result, state: item.state, revisions: item.revisions }; }
   async markStaleByFingerprint(sourceFingerprint) { await this.ready; if (!sourceFingerprint) return { updated: 0 }; let updated = 0; for (const item of this.items.values()) if (item.document.sourceFingerprint && item.document.sourceFingerprint !== sourceFingerprint && item.state === 'current') { item.state = 'stale'; item.updatedAt = new Date().toISOString(); updated++; } if (updated) await this._persist(); return { updated }; }
   async supersede(id) { await this.ready; const item = this.items.get(id); if (!item) throw new Error('Presentation artifact not found: ' + id); item.state = 'superseded'; item.updatedAt = new Date().toISOString(); await this._persist(); return clone(item); }

@@ -21,8 +21,9 @@ async function loadBranding() {
     document.title = `${branding.name} Setup`;
     $('#brandName').textContent = branding.name;
     $('#brandSubtitle').textContent = `${branding.developer} · MCP for ChatGPT`;
+    $('#brandLogo').onerror = () => { $('#brandLogo').onerror = null; $('#brandLogo').src = 'assets/favicon.png'; };
     $('#brandLogo').src = branding.logoAsset;
-    $('#brandLogo').alt = `${branding.name} logo`;
+    $('#brandLogo').alt = branding.name + ' logo';
   } catch {}
 }
 function escapeHTML(value = '') { const el = document.createElement('span'); el.textContent = value; return el.innerHTML; }

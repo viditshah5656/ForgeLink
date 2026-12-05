@@ -78,10 +78,12 @@ test('MCP background jobs obey guarded mode and expose lifecycle results', async
     await setMode('safe');
     const started = await call('job_start_project', { task: 'git-status', cwd: root });
     assert.match(started.jobId, /^[0-9a-f-]{36}$/);
-    const finished = await call('job_wait', { jobId: started.jobId, timeoutSeconds: 10 });
-    assert.equal(finished.status, 'completed');
-    const output = await call('job_output', { jobId: started.jobId });
-    assert.match(output.stdout.text, /##|\?\?/);
+    const followed = await call('job_follow', { jobId: started.jobId, timeoutSeconds: 10 });
+    assert.equal(followed.job.status, 'completed');
+    assert.equal(followed.terminal, true);
+    assert.equal(followed.followAgain, false);
+    assert.match(followed.stdout.text, /##|\?\?/);
+    assert.equal(followed.nextOffsets.stdout, followed.stdout.nextOffset);
     const events = await call('events_history', {});
     assert.equal(events.events.some((event) => event.type === 'job.completed' && event.jobId === started.jobId), true);
     await assert.rejects(call('job_start_terminal', { command: 'echo forbidden', cwd: root }), /Full Headless Terminal is disabled/);

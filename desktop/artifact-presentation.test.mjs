@@ -147,6 +147,28 @@ testFn('supports private local image assets referenced from natural markdown', (
   }), /missing artifact asset/i);
 });
 
+testFn('supports a secure local video asset in a structured artifact block', () => {
+  const artifact = createArtifactDocument({
+    type: 'generic-document',
+    title: 'Product launch video',
+    sections: [{
+      title: 'Launch film',
+      blocks: [{ type: 'video', content: { src: 'asset:launch-film', title: 'Launch film preview' } }],
+    }],
+    assets: [{
+      id: 'launch-film', type: 'video', alt: 'Launch film preview', role: 'marketing',
+      source: { kind: 'approved-local-file', path: 'C:/approved/launch.mp4' },
+    }],
+    evidence: [], verification: [],
+  });
+  assert.equal(artifact.assets[0].type, 'video');
+  assert.equal(artifact.sections[0].blocks[0].type, 'video');
+  assert.throws(() => createArtifactDocument({
+    ...artifact,
+    sections: [{ title: 'Broken', blocks: [{ type: 'video', content: { src: 'asset:missing-video' } }] }],
+  }), /missing or non-video asset/i);
+});
+
 testFn('persists artifacts and marks source-dependent artifacts stale', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -160,6 +182,15 @@ testFn('persists artifacts and marks source-dependent artifacts stale', async ()
       evidence: [], verification: [],
     });
     assert.equal(runtime.get(created.id).state, 'current');
+    const updated = await runtime.update(created.id, { title: 'Plan v2', summary: 'Updated revision summary.' });
+    assert.equal(updated.revisions, 2);
+    assert.equal(updated.revisionHistory.length, 2);
+    assert.equal(updated.revisionHistory[0].hasSnapshot, true);
+    const prior = await runtime.getRevision(created.id, 1);
+    assert.equal(prior.current, false);
+    assert.equal(prior.document.title, 'Plan');
+    assert.equal((await runtime.getRevision(created.id, 2)).current, true);
+    await assert.rejects(runtime.getRevision(created.id, 3), /revision number is invalid/i);
     await runtime.markStaleByFingerprint('xyz');
     assert.equal(runtime.get(created.id).state, 'stale');
     const restored = new ArtifactPresentationRuntime({ dataDir });

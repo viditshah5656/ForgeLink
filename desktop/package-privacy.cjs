@@ -69,20 +69,19 @@ function findPackagePrivacyViolations(buildPath) {
   return violations.sort();
 }
 
-function verifyPackagePrivacyHook(buildPath, _electronVersion, _platform, _arch, callback) {
-  try {
-    const violations = findPackagePrivacyViolations(buildPath);
-    if (violations.length) {
-      const preview = violations.slice(0, 20).join(', ');
-      throw new Error(
-        'ForgeLink privacy guard blocked packaging because local private state was staged: ' +
-        preview +
-        (violations.length > 20 ? ' (+' + (violations.length - 20) + ' more)' : ''),
-      );
-    }
-    callback();
-  } catch (error) {
-    callback(error);
+async function verifyPackagePrivacyHook({ buildPath } = {}) {
+  if (typeof buildPath !== 'string' || !buildPath.trim()) {
+    throw new TypeError('Electron Packager did not provide a valid beforeAsar buildPath.');
+  }
+
+  const violations = findPackagePrivacyViolations(buildPath);
+  if (violations.length) {
+    const preview = violations.slice(0, 20).join(', ');
+    throw new Error(
+      'ForgeLink privacy guard blocked packaging because local private state was staged: ' +
+      preview +
+      (violations.length > 20 ? ' (+' + (violations.length - 20) + ' more)' : ''),
+    );
   }
 }
 

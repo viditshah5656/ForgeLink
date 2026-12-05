@@ -8,7 +8,7 @@
 
 **Controlled filesystem access · Git-aware coding · headless terminal execution · cross-platform system tools · recoverable engineering workflows · MCP Apps**
 
-[![Version](https://img.shields.io/badge/version-4.1.3-111111?style=for-the-badge)](./package.json)
+[![Version](https://img.shields.io/badge/version-4.1.8-111111?style=for-the-badge)](./package.json)
 [![License](https://img.shields.io/badge/license-MIT-111111?style=for-the-badge)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-111111?style=for-the-badge)](#platform-support)
 [![Electron](https://img.shields.io/badge/Electron-44-111111?style=for-the-badge&logo=electron)](https://www.electronjs.org/)
@@ -38,6 +38,7 @@ The design is intentionally **ChatGPT-first**: ChatGPT remains the reasoning and
 | **Project semantic memory** | Private per-project engineering context that improves continuity without running a local LLM or vector database. |
 | **MCP Apps** | Rich approval, artifact, PDF/report, and Codex-style diff-review surfaces inside compatible ChatGPT hosts. |
 | **Agent orchestration** | Scoped task graphs, native worker packets, bounded process access, resource budgets, and reviewed integration. |
+| **Multi-chat goal rooms** | Durable shared goals, leased work queues, bounded cross-chat relays, completion votes, restart recovery, and a live desktop view for explicitly joined ChatGPT Web conversations. |
 
 ## Architecture
 
@@ -83,6 +84,20 @@ flowchart LR
     I --> J[Final code-change review]
     J --> K[Git commit / publish]
 ```
+
+## Cross-provider AI Mesh
+
+ForgeLink can coordinate active **ChatGPT, Claude, Gemini and local-model MCP clients** in one durable room. Provider- and capability-targeted tasks, private/direct messages, dependency gates, leases, verification evidence and completion votes are exposed via the `ai_mesh_*` tools. Peer identities are self-declared and a dormant consumer AI chat cannot be automatically awakened by the MCP server. See [AI Mesh](./docs/AI-MODEL-MESH.md) and [Universal AI Connectors](./docs/UNIVERSAL-AI-CONNECTORS.md).
+
+## Multi-chat goal rooms
+
+Separate ChatGPT Web conversations connected to the same ForgeLink backend can explicitly join one durable goal room. The room keeps a shared objective, acceptance criteria, participant capabilities, leased work queue, bounded relay messages, checkpoints, blockers, evidence, and completion votes. ForgeLink restores that state after backend or desktop restarts and shows the live coordination feed on the desktop **Goal Rooms** page.
+
+ForgeLink does not scrape tabs or private chat histories and cannot manufacture a ChatGPT model turn. Each conversation joins through the `goal_room_*` MCP tools; ChatGPT remains responsible for turn scheduling and account limits. See [Multi-chat goal rooms](./docs/MULTI-CHAT-GOAL-ROOMS.md) for the lifecycle, security model, recovery behavior, and full tool surface.
+
+## Automatic parallel ChatGPT workers
+
+If your ChatGPT workspace supports published Workspace Agents, ForgeLink can divide one goal into scoped planner, researcher, builder, reviewer, and verifier assignments, then trigger real ChatGPT web conversations concurrently. The complete worker context stays in each ChatGPT conversation; ForgeLink keeps no persistent worker checkpoint in this mode. Configure the private `FORGELINK_WORKSPACE_AGENT_*` values shown in `.env.example`, publish the worker agents with ForgeLink connected as an MCP app, then ask the coordinator chat to create a parallel worker team. The desktop **Agent Runtime** page shows each live worker and its ChatGPT conversation link. See [LLM / Subagent Architecture](./docs/LLM-SUBAGENT-ARCHITECTURE.md) for setup and safeguards.
 
 ## Clone and run from source
 
@@ -299,7 +314,7 @@ ForgeLink is released under the [MIT License](./LICENSE).
 
 <div align="center">
 
-**ForgeLink 4.1.3 · Built by Vidit Shah**
+**ForgeLink 4.1.5 · Built by Vidit Shah**
 
 Secure local capability. Explicit human control. Reproducible engineering.
 

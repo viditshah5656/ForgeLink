@@ -77,7 +77,11 @@ function applyBranding() {
   document.title = `${branding.name} · ${nav.find(x => x[0] === page)?.[1] || 'Dashboard'}`;
   $$('[data-brand-name]').forEach(el => { el.textContent = branding.name; });
   $$('[data-brand-subtitle]').forEach(el => { el.textContent = `${branding.developer} · MCP Control Center`; });
-  $$('[data-brand-logo]').forEach(el => { el.src = branding.logoAsset; el.alt = `${branding.name} logo`; });
+  $$('[data-brand-logo]').forEach(el => {
+    el.alt = branding.name + ' logo';
+    el.onerror = () => { el.onerror = null; el.src = 'assets/favicon.png'; };
+    el.src = 'assets/' + (branding.logoAsset || BRANDING_FALLBACK.logoAsset);
+  });
 }
 async function fetchJSON(url) { const response = await fetch(url); const data = await response.json(); if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`); return data; }
 async function loadBranding() {
@@ -202,4 +206,70 @@ async function initTerminal() {
 function escapeHTML(value='') { const d=document.createElement('div'); d.textContent=value; return d.innerHTML; }
 function escapeAttr(value='') { return escapeHTML(value).replaceAll('`','&#96;'); }
 
-loadStatus(); initFiles(); initTools(); initLogs(); initFolderManager(); initFolderPicker(); initTerminal();
+function providerLogoSVG(providerId) {
+  switch (providerId) {
+    case 'google-gemini':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="webGeminiGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4285F4"/><stop offset="52%" stop-color="#9B72CB"/><stop offset="100%" stop-color="#D96570"/></linearGradient></defs><path fill="url(#webGeminiGrad)" stroke="none" d="M12 2c.5 5.1 4.9 9.5 10 10-5.1.5-9.5 4.9-10 10-.5-5.1-4.9-9.5-10-10C7.1 11.5 11.5 7.1 12 2Z"/></svg>';
+    case 'openai-chatgpt':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#10A37F" stroke="none" d="M21.5 10.2a5.4 5.4 0 0 0-.46-4.44 5.5 5.5 0 0 0-5.9-2.64A5.46 5.46 0 0 0 11 1.3a5.5 5.5 0 0 0-5.24 3.8A5.45 5.45 0 0 0 2.1 7.75a5.5 5.5 0 0 0 .68 6.45 5.42 5.42 0 0 0 .46 4.44 5.5 5.5 0 0 0 5.9 2.64 5.46 5.46 0 0 0 4.12 1.82 5.5 5.5 0 0 0 5.24-3.8 5.45 5.45 0 0 0 3.66-2.65 5.5 5.5 0 0 0-.66-6.45ZM13.26 21.4a4.08 4.08 0 0 1-2.62-.95l.13-.07 4.35-2.51a.7.7 0 0 0 .35-.61v-6.14l1.84 1.06a.06.06 0 0 1 .03.05v5.08a4.1 4.1 0 0 1-4.08 4.09ZM4.5 17.65a4.07 4.07 0 0 1-.49-2.74l.13.08 4.35 2.51a.7.7 0 0 0 .7 0l5.32-3.07v2.12a.06.06 0 0 1-.03.05l-4.4 2.54a4.1 4.1 0 0 1-5.58-1.5ZM3.36 8.2A4.08 4.08 0 0 1 5.5 6.4v5.17a.7.7 0 0 0 .35.61l5.3 3.06-1.84 1.06a.06.06 0 0 1-.06 0L4.86 13.76A4.1 4.1 0 0 1 3.36 8.2Zm15.11 3.51-5.31-3.07 1.84-1.06a.06.06 0 0 1 .06 0l4.4 2.54a4.1 4.1 0 0 1-.64 7.4v-5.2a.7.7 0 0 0-.35-.61Zm1.83-2.75-.13-.08-4.35-2.51a.7.7 0 0 0-.7 0l-5.32 3.07V7.32a.06.06 0 0 1 .03-.05l4.4-2.54a4.1 4.1 0 0 1 6.07 4.23Zm-11.5 3.79-1.84-1.06a.06.06 0 0 1-.03-.05V6.56a4.1 4.1 0 0 1 6.72-3.14l-.13.07-4.35 2.51a.7.7 0 0 0-.35.61l-.02 6.14Zm1-2.16 2.37-1.37 2.37 1.37v2.73l-2.37 1.37-2.37-1.37V10.6Z"/></svg>';
+    case 'anthropic-claude':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="#D97757" stroke-width="2" stroke-linecap="round" d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9"/><circle cx="12" cy="12" r="2.2" fill="#D97757" stroke="none"/></svg>';
+    case 'cursor':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#38BDF8" fill-opacity=".22" stroke="#38BDF8" stroke-width="1.6" stroke-linejoin="round" d="M12 3 20 7.6v8.8L12 21l-8-4.6V7.6L12 3Z"/><path fill="none" stroke="#38BDF8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M12 12 20 7.6M12 12v9M12 12 4 7.6"/></svg>';
+    case 'vscode':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="#007ACC" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17.5 3.5 21 5.2v13.6l-3.5 1.7L8 12l9.5-8.5ZM8 12 4.2 15.2 3 14.3V9.7l1.2-.9L8 12Z"/></svg>';
+    case 'windsurf':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="#09B6A2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 17c3.2-5.5 6.8-8.8 11-10-1.2 4.2.4 7.5 5 9-3.8 1.5-8.2 1.8-16 1Z"/></svg>';
+    case 'cline':
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="3" fill="#A855F7" fill-opacity=".18" stroke="#A855F7" stroke-width="1.7"/><path fill="none" stroke="#D8B4FE" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="m8 10 2.5 2.2L8 14.4M12.5 14.5h3.5"/></svg>';
+    default:
+      return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5" fill="none" stroke="#94A3B8" stroke-width="1.6"/><path fill="none" stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round" d="M8.5 12h7M12 8.5v7"/></svg>';
+  }
+}
+
+async function initConnectedAccounts() {
+  const grid = $('#webAccountsGrid'), badge = $('#webAccountsSummary');
+  if (!grid) return;
+  async function load() {
+    try {
+      const data = await fetchJSON('api/connected-accounts');
+      const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      const summary = data.summary || { total: accounts.length, connectedCount: 0, authorizedCount: 0, providerCount: 0 };
+      if (badge) badge.textContent = `${summary.connectedCount + summary.authorizedCount} active · ${summary.providerCount} provider${summary.providerCount === 1 ? '' : 's'}`;
+      if (!accounts.length) {
+        grid.innerHTML = '<article class="card card-pad"><div class="empty-state">No AI accounts have authorized this ForgeLink endpoint yet.</div></article>';
+        return;
+      }
+      grid.innerHTML = accounts.map((a) => {
+        const pid = escapeAttr(a.providerId || 'other');
+        const hosts = Array.isArray(a.redirectHosts) && a.redirectHosts.length ? a.redirectHosts.join(', ') : 'Direct MCP';
+        const scopes = Array.isArray(a.scopes) && a.scopes.length ? a.scopes.join(', ') : 'Standard MCP';
+        const activity = a.requestCount > 0 ? `${a.requestCount} req${a.requestCount === 1 ? '' : 's'}${a.lastTool ? ` · ${a.lastTool}` : ''}` : 'No requests yet';
+        const statusCls = a.status === 'connected' ? 'read' : a.status === 'expired' ? 'delete' : 'execute';
+        const statusText = a.status === 'connected' ? 'Connected' : a.status === 'authorized' ? 'Authorized' : a.status === 'expired' ? 'Expired' : 'Ready';
+        return `<article class="card card-pad web-account-card">
+          <div class="web-account-head">
+            <div class="web-account-brand">
+              <span class="web-account-logo ${pid}">${providerLogoSVG(a.providerId)}</span>
+              <div><strong>${escapeHTML(a.providerName)} · ${escapeHTML(a.vendor || 'MCP')}</strong><small>${escapeHTML(a.accountLabel || a.clientName || a.providerName)}</small></div>
+            </div>
+            <span class="badge ${statusCls}">${statusText}</span>
+          </div>
+          <div class="web-account-meta">
+            <div><span>Connection</span><strong>${escapeHTML(a.connectionType || 'MCP')}</strong></div>
+            <div><span>Origin</span><strong>${escapeHTML(hosts)}</strong></div>
+            <div><span>Scopes</span><strong>${escapeHTML(scopes)}</strong></div>
+            <div><span>Activity</span><strong>${escapeHTML(activity)}</strong></div>
+          </div>
+        </article>`;
+      }).join('');
+    } catch (error) {
+      if (badge) badge.textContent = 'Unavailable';
+      grid.innerHTML = `<article class="card card-pad"><div class="empty-state">${icon('alert')}<div>${escapeHTML(error.message)}</div></div></article>`;
+    }
+  }
+  window.addEventListener('mcp:refresh', load);
+  load();
+}
+
+loadStatus(); initConnectedAccounts(); initFiles(); initTools(); initLogs(); initFolderManager(); initFolderPicker(); initTerminal();

@@ -70,6 +70,7 @@ export class WebSubagentManager {
     runtime = runNativeAgent, providerRegistry = defaultModelProviderRegistry,
     toolsFactory = createSubagentTools, workspaceFactory = prepareSubagentWorkspace, agentToolsFactory = null,
     processToolsFactory = null, host = new ChatGPTWebHost(),
+    persistCheckpoints = host.capabilities().localStatePersistence !== false,
     maxNativeChildDepth = MAX_NATIVE_CHILD_DEPTH, maxNativeDescendants = MAX_NATIVE_DESCENDANTS } = {}) {
     if (!dataDir) throw new Error('dataDir is required');
     if (!Number.isInteger(maxNativeChildDepth) || maxNativeChildDepth < 1 || maxNativeChildDepth > 32) {
@@ -90,6 +91,7 @@ export class WebSubagentManager {
     this.processToolsFactory = processToolsFactory;
     this.host = host;
     if (host.capabilities().independentContexts) assertIndependentHost(host);
+    this.persistCheckpoints = persistCheckpoints !== false;
     this.onEvent = onEvent;
     this.workspaces = new Map();
     this.scopes = new Map();
@@ -100,6 +102,7 @@ export class WebSubagentManager {
     this.rootChildCounts = new Map();
     this.hostContextIds = new Set();
     this.checkpointWrites = new Map();
+    this.volatileCheckpoints = new Map();
     this.reviews = new Map();
     this.applied = new Set();
     this.orchestrator = new AgentOrchestrator({
@@ -221,7 +224,7 @@ export class WebSubagentManager {
   }
 
   _requireWorkerCapability(session, capabilityToken, fromHost) {
-    if (fromHost || session.task.swarmId || session.hostManaged) return;
+    if (fromHost || session.task.swarmId) return;
     const expected = this.workerCapabilities.get(session.id);
     if (!expected || typeof capabilityToken !== 'string' ||
         !/^[A-Za-z0-9_-]{43}$/.test(capabilityToken)) throw new Error('Invalid worker capability');
@@ -328,6 +331,14 @@ export class WebSubagentManager {
       if (task.provider === 'chatgpt_web') {
         await this._saveCheckpoint(context.id, task, workspace, 'ready', {});
         result = await new Promise((resolve, reject) => {
+          const hostCapabilities = this.host.capabilities();
+          const hostManaged = hostCapabilities.independentContexts === true;
+          const remoteToolCallbacks = hostManaged && hostCapabilities.remoteToolCallbacks === true;
+          const remoteCapabilityToken = remoteToolCallbacks ? crypto.randomBytes(32).toString('base64url') : null;
+          if (remoteCapabilityToken) {
+            this.workerCapabilities.set(context.id, crypto.createHash('sha256').update(remoteCapabilityToken).digest());
+          }
+          const hostAbortController = new AbortController();
           const session = { id: context.id, groupId: context.groupId, task, workspace, toolSpecs, instructions,
             delegableToolNames: new Set(toolSpecs.filter((tool) => layer.specs.some((fileTool) => fileTool.name === tool.name))
               .map((tool) => tool.name)),
@@ -335,8 +346,10 @@ export class WebSubagentManager {
               ? layer.execute(name, args) : agentTools?.specs.some((tool) => tool.name === name)
                 ? agentTools.execute(name, args) : processTools.execute(name, args),
             resolve, reject, signal, state: 'ready', toolCalls: 0,
-            hostManaged: this.host.capabilities().independentContexts === true, hostContext: null };
+            hostManaged, remoteToolCallbacks, remoteCapabilityToken, hostAbortController,
+            hostSignal: hostAbortController.signal, hostContext: null };
           const abort = () => {
+            hostAbortController.abort(signal.reason || new Error('ChatGPT Web worker was cancelled'));
             this.webSessions.delete(context.id);
             this.workerCapabilities.delete(context.id);
             if (session.hostContext) void this.host.cancelSubagent(session.hostContext).catch(() => {});
@@ -399,13 +412,18 @@ export class WebSubagentManager {
         workspaceId: session.id, workspaceRoot: session.workspace.root,
         readScopes: session.task.readPaths, writeScopes: session.task.writePaths,
         tools: session.toolSpecs, reasoning: session.task.reasoning,
+        capabilityToken: session.remoteCapabilityToken,
         executeTool: async (name, args = {}) => this.invokeWebTool(session.id, name, args, { fromHost: true }),
         heartbeat: () => this.heartbeatWebTask(session.id, { fromHost: true }),
         checkpoint: (progress) => this.checkpointWebTask(session.id, progress, { fromHost: true }),
-        signal: session.signal,
+        signal: session.hostSignal,
       });
       if (!hostContext || typeof hostContext.contextId !== 'string' || !hostContext.contextId) {
         throw new Error('LLM host did not attest an independent context ID');
+      }
+      if (this.webSessions.get(session.id) !== session) {
+        await this.host.cancelSubagent(hostContext).catch(() => {});
+        return;
       }
       if (this.hostContextIds.has(hostContext.contextId)) throw new Error('LLM host reused an independent context ID');
       if (session.task.reasoning.mode !== 'default' || session.task.reasoning.effort) {
@@ -425,7 +443,7 @@ export class WebSubagentManager {
         return;
       }
       session.hostContext = hostContext;
-      const result = await this.host.waitForSubagent(hostContext, { signal: session.signal });
+      const result = await this.host.waitForSubagent(hostContext, { signal: session.hostSignal });
       if (this.webSessions.get(session.id) === session) await this.finishWebTask(session.id, result, { fromHost: true });
     } catch (error) {
       if (this.webSessions.get(session.id) === session) {
@@ -461,6 +479,12 @@ export class WebSubagentManager {
     };
     const encoded = JSON.stringify(redactSecrets(packet));
     if (Buffer.byteLength(encoded, 'utf8') > 128 * 1024) throw new RangeError('Resume packet exceeds 128 KiB');
+    if (!this.persistCheckpoints) {
+      const value = JSON.parse(encoded);
+      this.volatileCheckpoints.set(id, value);
+      try { this.onEvent({ type: 'checkpointed', id, state, persistence: 'transient' }); } catch { /* Observers cannot fail a worker. */ }
+      return value;
+    }
     const previous = this.checkpointWrites.get(id) || Promise.resolve();
     const write = previous.catch(() => {}).then(async () => {
       await fs.mkdir(path.dirname(file), { recursive: true });
@@ -479,7 +503,7 @@ export class WebSubagentManager {
   async checkpointWebTask(id, progress = {}, { fromHost = false, capabilityToken } = {}) {
     const session = this.webSessions.get(id);
     if (!session || session.state !== 'ready') throw new Error('Worker is not active');
-    if (session.hostManaged && !fromHost) throw new Error('Host-managed worker checkpoint must come from its independent LLM host');
+    if (session.hostManaged && !session.remoteToolCallbacks && !fromHost) throw new Error('Host-managed worker checkpoint must come from its independent LLM host');
     this._requireWorkerCapability(session, capabilityToken, fromHost);
     const bounded = boundedContext(progress) || {};
     const fields = ['completedWork', 'remainingWork', 'filesChanged', 'artifacts', 'tests', 'failures', 'blockers'];
@@ -497,6 +521,11 @@ export class WebSubagentManager {
   }
 
   async resumePacket(id) {
+    if (!this.persistCheckpoints) {
+      const packet = this.volatileCheckpoints.get(id);
+      if (!packet) throw new Error('No transient worker checkpoint is available; resume from the ChatGPT worker conversation');
+      return JSON.parse(JSON.stringify(packet));
+    }
     const encoded = await fs.readFile(this._checkpointPath(id), 'utf8');
     if (Buffer.byteLength(encoded, 'utf8') > 128 * 1024) throw new Error('Resume packet exceeds 128 KiB');
     const packet = JSON.parse(encoded);
@@ -507,7 +536,16 @@ export class WebSubagentManager {
   status(id) {
     const record = this.orchestrator.status(id);
     const lineage = this.childLineage.get(id);
-    return lineage ? { ...record, parentWorkerId: lineage.parentId, nativeChildDepth: lineage.depth } : record;
+    const session = this.webSessions.get(id);
+    const host = session?.hostContext ? {
+      contextId: session.hostContext.contextId,
+      conversationUrl: session.hostContext.conversationUrl || null,
+      runId: session.hostContext.runId || null,
+      status: session.hostContext.status || record.state,
+      memoryOwner: this.host.capabilities().memoryOwner,
+    } : undefined;
+    const enriched = host ? { ...record, host } : record;
+    return lineage ? { ...enriched, parentWorkerId: lineage.parentId, nativeChildDepth: lineage.depth } : enriched;
   }
   sourceRoot(id) {
     const workspace = this.workspaces.get(id);
@@ -516,16 +554,38 @@ export class WebSubagentManager {
   }
   result(id) { return this.orchestrator.result(id); }
   list(options) { return this.orchestrator.list(options); }
+  liveWorkers({ groupId, limit = MAX_AGENTS } = {}) {
+    const maximum = Math.max(1, Math.min(MAX_AGENTS, limit));
+    return [...this.webSessions.values()]
+      .filter((session) => !groupId || session.groupId === groupId)
+      .slice(0, maximum)
+      .map((session) => ({
+        id: session.id,
+        groupId: session.groupId,
+        label: session.task.label,
+        role: session.task.role,
+        state: session.hostContext?.status || (session.hostManaged ? 'launching' : 'ready_for_handoff'),
+        executionMode: this.host.capabilities().executionMode,
+        memoryOwner: this.host.capabilities().memoryOwner,
+        conversationUrl: session.hostContext?.conversationUrl || null,
+        runId: session.hostContext?.runId || null,
+        task: session.task.prompt,
+        toolCalls: session.toolCalls,
+        startedAt: session.hostContext?.createdAt || null,
+      }));
+  }
   stats() { return { ...this.orchestrator.stats(), runtime: this.host.capabilities().executionMode, nativeRuntimeAvailable: false,
-    defaultModel: this.defaultModel, maxAgentsPerBatch: MAX_AGENTS, retainedWorkspaces: this.workspaces.size }; }
+    defaultModel: this.defaultModel, maxAgentsPerBatch: MAX_AGENTS, retainedWorkspaces: this.workspaces.size,
+    memoryOwner: this.host.capabilities().memoryOwner, localStatePersistence: this.persistCheckpoints,
+    activeChatGPTContexts: this.host.activeRuns?.().length || 0 }; }
   async providers({ signal } = {}) {
     const capabilities = this.host.capabilities();
     return { providers: [
-      { id: 'chatgpt_web', kind: 'mcp-host', available: true, healthy: true,
+      { id: capabilities.provider || 'chatgpt_web', kind: capabilities.independentContexts ? 'workspace-agent-host' : 'mcp-host', available: true, healthy: true,
         model: null, latencyMs: null,
         capabilities,
         reason: capabilities.independentContexts
-          ? 'An independent LLM host bridge is attached.'
+          ? 'Published ChatGPT Workspace Agents provide independent, parallel web conversations whose durable context is owned by ChatGPT.'
           : 'The connected ChatGPT conversation performs these assignments. MCP cannot create separate ChatGPT contexts or select their reasoning configuration.' },
     ] };
   }
@@ -580,7 +640,7 @@ export class WebSubagentManager {
   heartbeatWebTask(id, { fromHost = false, capabilityToken } = {}) {
     const session = this.webSessions.get(id);
     if (!session || session.state !== 'ready') throw new Error('ChatGPT Web worker is not awaiting coordinator activity');
-    if (session.hostManaged && !fromHost) throw new Error('Host-managed worker activity must come from its independent LLM host');
+    if (session.hostManaged && !session.remoteToolCallbacks && !fromHost) throw new Error('Host-managed worker activity must come from its independent LLM host');
     this._requireWorkerCapability(session, capabilityToken, fromHost);
     return this.orchestrator.heartbeat(id);
   }
@@ -588,7 +648,7 @@ export class WebSubagentManager {
   async invokeWebTool(id, name, args = {}, { fromHost = false, capabilityToken } = {}) {
     const session = this.webSessions.get(id);
     if (!session || session.state !== 'ready') throw new Error('ChatGPT Web worker is not available for tool calls');
-    if (session.hostManaged && !fromHost) throw new Error('Host-managed worker tools must be called by its independent LLM host');
+    if (session.hostManaged && !session.remoteToolCallbacks && !fromHost) throw new Error('Host-managed worker tools must be called by its independent LLM host');
     this._requireWorkerCapability(session, capabilityToken, fromHost);
     if (!session.toolSpecs.some((tool) => tool.name === name)) throw new Error(`Tool is not assigned to worker ${id}: ${name}`);
     if (++session.toolCalls > 200) throw new Error('Worker tool-call budget exceeded');
@@ -611,7 +671,7 @@ export class WebSubagentManager {
   async finishWebTask(id, result, { fromHost = false, capabilityToken } = {}) {
     const session = this.webSessions.get(id);
     if (!session || session.state !== 'ready') throw new Error('ChatGPT Web worker is not awaiting a result');
-    if (session.hostManaged && !fromHost) throw new Error('Host-managed worker result must come from its independent LLM host');
+    if (session.hostManaged && !session.remoteToolCallbacks && !fromHost) throw new Error('Host-managed worker result must come from its independent LLM host');
     this._requireWorkerCapability(session, capabilityToken, fromHost);
     this.orchestrator.heartbeat(id);
     const output = result && typeof result === 'object' ? result : { summary: String(result ?? '') };
@@ -624,8 +684,11 @@ export class WebSubagentManager {
       tests_passed: output.tests_passed ?? null, tests_failed: output.tests_failed ?? null,
       blockers: Array.isArray(output.blockers) ? output.blockers.slice(0, 50) : [],
       recommendations: Array.isArray(output.recommendations) ? output.recommendations.slice(0, 50) : [],
-      provider: 'chatgpt_web', model: session.hostManaged ? session.hostContext?.model || null : null,
+      provider: this.host.capabilities().provider || 'chatgpt_web', model: session.hostManaged ? session.hostContext?.model || null : null,
       host_context_id: session.hostContext?.contextId || null,
+      conversation_url: output.conversation_url || session.hostContext?.conversationUrl || null,
+      run_id: output.run_id || session.hostContext?.runId || null,
+      memory_owner: this.host.capabilities().memoryOwner,
       reasoning: session.hostManaged ? session.hostContext?.reasoning || null : null,
       tool_calls: session.toolCalls };
     await this._saveCheckpoint(id, session.task, session.workspace, completed.status, {
@@ -638,6 +701,7 @@ export class WebSubagentManager {
     session.signal?.removeEventListener('abort', session.abort);
     this.webSessions.delete(id);
     this.workerCapabilities.delete(id);
+    if (!fromHost) session.hostAbortController?.abort(new Error('Worker submitted a ForgeLink result'));
     session.resolve(completed);
     return { id, accepted: true };
   }

@@ -33,6 +33,29 @@ test('read mode lists settings but full mode is required to open one', async () 
   assert.ok(calls.length >= 1);
 });
 
+test('interactive input remains separately disabled even with Full System Control', async () => {
+  const control = new WindowsSystemControl({ dataDir: '.', platform: 'win32', getMode: () => 'full', exec: async () => ({ stdout: '{}', stderr: '' }) });
+  await assert.rejects(() => control.interactiveInput({ action: 'move', x: 10, y: 20 }), /INTERACTIVE_UI_DISABLED/);
+});
+
+test('interactive input is bounded and guarded before native execution', async () => {
+  let guarded = 0;
+  const control = new WindowsSystemControl({
+    dataDir: '.',
+    platform: 'win32',
+    getMode: () => 'full',
+    interactiveEnabled: () => true,
+    guardInteractive: async () => { guarded += 1; },
+    exec: async () => ({ stdout: '{}', stderr: '' }),
+  });
+  control.runJson = async (_script, args) => ({ action: args.action, cursor: { x: args.x, y: args.y } });
+  const moved = await control.interactiveInput({ action: 'move', x: 40, y: 50 });
+  assert.equal(moved.cursor.x, 40);
+  assert.equal(guarded, 1);
+  await assert.rejects(() => control.interactiveInput({ action: 'key', key: 'f12' }), /Unsupported key/);
+  await assert.rejects(() => control.interactiveInput({ action: 'type', text: '' }), /1 to 1000/);
+});
+
 test('Registry inspection blocks credential and authentication hives before execution', async () => {
   let executions = 0;
   const control = new WindowsSystemControl({ dataDir: '.', platform: 'win32', getMode: () => 'read', exec: async () => { executions += 1; return { stdout: '{}', stderr: '' }; } });
@@ -45,7 +68,7 @@ test('screenshot returns PNG bytes using a mocked capture backend', async () => 
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'forgelink-win-'));
   try {
     const control = new WindowsSystemControl({ dataDir: dir, platform: 'win32', getMode: () => 'read', exec: async () => ({ stdout: '{}', stderr: '' }) });
-    control.runJson = async (_script, args) => {
+    control.runScreenshotJson = async (args) => {
       const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z3K0AAAAASUVORK5CYII=', 'base64');
       await fsp.mkdir(path.dirname(args.output), { recursive: true });
       await fsp.writeFile(args.output, png);

@@ -10,6 +10,7 @@ import net from 'node:net';
 import { normalizeTerminalMode, normalizeSystemControlMode, normalizeAutomationMode, redactSensitive } from './shared.mjs';
 import { platformName } from './platform-runtime.mjs';
 import { deriveRuntimeState } from './runtime-health.mjs';
+import { buildInstallationEndpoint, encodeCompactInstallationId, isRelayAgentFresh, normalizeManagedRelayOrigin, validateInstallationIdentity } from './universal-relay-identity.mjs';
 import {
   LOCAL_SECURITY_MAINTENANCE_TTL_MS,
   applyLocalSecurityMaintenanceEnv,
@@ -26,11 +27,26 @@ import {
   sanitizeConfiguration,
   validateConnectionInput,
 } from './tunnel-connections.mjs';
+import { isTrustedDashboardRenderer, requestDashboardApi } from './dashboard-api-bridge.mjs';
+import { MANAGED_LOCAL_MCP_CLIENTS, inspectLocalMcpClient, setLocalMcpClientEnabled } from './universal-client-config.mjs';
+import { ACCOUNT_PROVIDERS, mapLocalClientIdToProviderId, summarizeConnectedAccounts } from './connected-accounts.mjs';
+import { createIsolatedBrowserRuntime } from './isolated-browser-runtime.mjs';
+
+
+// Development sessions have a separate Chromium profile and local-only service ports.
+// An installed ForgeLink instance may stay connected to ChatGPT while npm run dev runs.
+const IS_DEV_STANDALONE = !app.isPackaged && process.env.FORGELINK_DEV_SHARED_PROFILE !== '1';
+if (IS_DEV_STANDALONE) {
+  const devData = path.join(app.getPath('appData'), 'ForgeLink Development');
+  fs.mkdirSync(devData, { recursive: true });
+  app.setPath('userData', devData);
+}
 
 const moduleDir = path.join(app.getAppPath(), '.vite', 'build');
-const PORT = 24024;
-const DASHBOARD_PORT = 24025;
-const HEALTH_PORT = 24124;
+const PORT = IS_DEV_STANDALONE ? 25024 : 24024;
+const DASHBOARD_PORT = IS_DEV_STANDALONE ? 25025 : 24025;
+const HEALTH_PORT = IS_DEV_STANDALONE ? 25124 : 24124;
+const BROWSER_AGENT_PORT = IS_DEV_STANDALONE ? 25127 : 24127;
 const links = Object.freeze({
   tunnels: 'https://platform.openai.com/settings/organization/tunnels',
   keys: 'https://platform.openai.com/settings/organization/api-keys',
@@ -40,6 +56,8 @@ const links = Object.freeze({
 });
 
 let mainWindow;
+let isolatedBrowser;
+let browserEngineError = null;
 let backendProcess;
 const tunnelProcesses = new Map();
 const tunnelRuntime = new Map();
@@ -70,6 +88,697 @@ if (squirrelStartup) app.quit();
 
 function dataPath(...parts) {
   return path.join(app.getPath('userData'), ...parts);
+}
+
+const managedRelaySupported = ['win32', 'darwin'].includes(process.platform);
+const legacyConnectorRoot = process.platform === 'win32' ? 'C:\\Coding' : null;
+async function selectedConnectorRoot() {
+  const access = await readJson(dataPath('access-config.json'), {});
+  return access?.allowedRoots?.[0] || legacyConnectorRoot;
+}
+const UNIVERSAL_CONNECTOR_HEALTH_INTERVAL_MS = 5_000;
+let universalConnectorStartPromise = null;
+let universalConnectorStartChild = null;
+let universalConnectorServerProcess = null;
+let universalRelayAgentProcess = null;
+let universalConnectorLastError = null;
+let universalConnectorHealthTimer;
+let universalConnectorHealthInFlight = false;
+let universalConnectorManuallyStopped = false;
+
+function universalConnectorResourcePath(name) {
+  return path.join(app.isPackaged ? process.resourcesPath : app.getAppPath(), name);
+}
+function universalConnectorDataDir() {
+  if (process.platform === 'darwin') return dataPath('universal-connector');
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'ForgeLinkUniversalConnector');
+}
+function universalConnectorStatusPath() { return path.join(universalConnectorDataDir(), 'status.json'); }
+function universalConnectorPasswordPath() { return path.join(universalConnectorDataDir(), 'authorization-password.txt'); }
+function universalConnectorActivePasswordPath() { return path.join(universalConnectorDataDir(), 'active-authorization-password.txt'); }
+function universalConnectorPublicConfigPath() { return path.join(universalConnectorDataDir(), 'public-endpoint.json'); } // legacy setup, retained only for cleanup compatibility
+function universalConnectorTokenPath() { return path.join(universalConnectorDataDir(), 'cloudflare-tunnel-token.txt'); } // legacy setup, retained only for cleanup compatibility
+function universalConnectorAgentConfigPath() { return path.join(universalConnectorDataDir(), 'relay-agent.json'); }
+function universalConnectorAgentStatusPath() { return path.join(universalConnectorDataDir(), 'relay-agent-status.json'); }
+function universalConnectorRelayConfigPath() { return universalConnectorResourcePath(path.join('relay', 'relay-public-config.json')); }
+async function readManagedRelayOrigin() {
+  const config = await readJson(universalConnectorRelayConfigPath(), null);
+  if (!config || typeof config.relayOrigin !== 'string' || !config.relayOrigin.trim()) {
+    throw new Error('This installer does not yet contain the publisher-managed relay address. The existing endpoint has not been stopped.');
+  }
+  return normalizeManagedRelayOrigin(config.relayOrigin);
+}
+async function enrollUniversalConnectorIdentity(relayOrigin) {
+  const response = await fetch(relayOrigin + '/api/enroll', {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (response.status === 429) throw new Error('ForgeLink relay enrollment is temporarily rate-limited. Try again later.');
+  if (!response.ok) throw new Error('ForgeLink could not register this installation with the managed relay (HTTP ' + response.status + ').');
+  let registration;
+  try { registration = await response.json(); }
+  catch { throw new Error('ForgeLink relay enrollment returned invalid registration data.'); }
+  if (registration.relayOrigin !== relayOrigin || registration.localPort !== 24026) {
+    throw new Error('ForgeLink relay enrollment returned an unexpected installation configuration.');
+  }
+  const identity = validateInstallationIdentity({
+    version: registration.version,
+    installationId: registration.installationId,
+    agentToken: registration.agentToken,
+    relayOrigin,
+    localPort: registration.localPort,
+    createdAt: registration.createdAt,
+    enrolled: true,
+  }, relayOrigin);
+  await writeUniversalConnectorProtectedFile(universalConnectorAgentConfigPath(), JSON.stringify(identity, null, 2));
+  return identity;
+}
+async function getOrCreateUniversalConnectorIdentity(relayOrigin, { create = false } = {}) {
+  const filename = universalConnectorAgentConfigPath();
+  const current = await readJson(filename, null);
+  if (current?.enrolled === true) {
+    const identity = validateInstallationIdentity(current, relayOrigin);
+    if (current.relayOrigin !== identity.relayOrigin || current.localPort !== identity.localPort) {
+      const updated = { ...identity, enrolled: true };
+      await writeUniversalConnectorProtectedFile(filename, JSON.stringify(updated, null, 2));
+      return updated;
+    }
+    return identity;
+  }
+  if (!create) return null;
+  // The relay issues and registers the private credential before the ID is exposed publicly.
+  // A client cannot claim another installation by winning a first-connection race.
+  return await enrollUniversalConnectorIdentity(relayOrigin);
+}
+function isProcessAlive(pid) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value < 1) return false;
+  try { process.kill(value, 0); return true; }
+  catch (error) { return error?.code === 'EPERM'; }
+}
+function isPortListening(port) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port: Number(port) });
+    let finished = false;
+    const finish = (value) => { if (finished) return; finished = true; socket.destroy(); resolve(value); };
+    socket.setTimeout(700);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => finish(false));
+  });
+}
+async function getUniversalConnectorStatus() {
+  const config = await readJson(dataPath('universal-connector-config.json'), { autoStart: true });
+  let saved = await readJson(universalConnectorStatusPath(), null);
+  let relayOrigin = null;
+  let identity = null;
+  try {
+    relayOrigin = await readManagedRelayOrigin();
+    identity = await getOrCreateUniversalConnectorIdentity(relayOrigin, { create: false });
+  } catch {}
+  const localPort = Number(saved?.port || 24026);
+  const expectedManagedPublicBase = relayOrigin && identity
+    ? relayOrigin + '/i/' + encodeCompactInstallationId(identity.installationId) : null;
+  const savedServerAlive = Boolean(saved?.oauthVerified === true && isProcessAlive(saved.serverPid) && await isPortListening(localPort));
+  // A ChatGPT-initiated backend refresh deliberately replaces the Node process.
+  // Confirm the replacement through its OAuth surface and repair the stale PID
+  // record so the durable relay identity remains continuously usable.
+  const restartedManagedServer = Boolean(expectedManagedPublicBase && saved?.serverPublicBaseUrl === expectedManagedPublicBase && saved?.oauthVerified === true && !savedServerAlive
+    && await isPortListening(localPort) && await isLocalOAuthReady());
+  if (restartedManagedServer) saved = await refreshManagedConnectorServerStatus(saved, localPort);
+  const localServerAlive = savedServerAlive || restartedManagedServer;
+  const agentSnapshot = await readJson(universalConnectorAgentStatusPath(), null);
+  const agentFresh = Boolean(relayOrigin && identity && agentSnapshot && isRelayAgentFresh(agentSnapshot, identity.installationId)
+    && isProcessAlive(agentSnapshot.pid));
+  const legacyRunning = Boolean(!relayOrigin && saved?.oauthVerified === true && isProcessAlive(saved.serverPid) && await isPortListening(localPort));
+  const running = Boolean((relayOrigin && identity && localServerAlive && agentFresh) || legacyRunning);
+  const endpoint = relayOrigin && identity
+    ? buildInstallationEndpoint(relayOrigin, identity.installationId)
+    : legacyRunning ? saved.endpoint : null;
+  const publicUrl = relayOrigin && identity
+    ? relayOrigin + '/i/' + encodeCompactInstallationId(identity.installationId)
+    : legacyRunning ? saved.publicUrl : null;
+  const endpointStability = identity && relayOrigin ? 'stable'
+    : legacyRunning && /\.trycloudflare\.com(?:\/|$)/i.test(saved?.publicUrl || '') ? 'temporary'
+    : endpoint ? 'stable' : 'unconfigured';
+  return {
+    supported: managedRelaySupported,
+    running,
+    starting: Boolean(universalConnectorStartPromise),
+    autoStart: config?.autoStart !== false,
+    endpoint,
+    publicUrl,
+    fixedEndpointConfigured: Boolean(identity && relayOrigin),
+    endpointStability,
+    tunnelTokenConfigured: false,
+    oauthPasswordConfigured: fs.existsSync(universalConnectorPasswordPath()),
+    installationId: identity?.installationId || null,
+    agentConnected: agentFresh,
+    localServiceRunning: localServerAlive || legacyRunning,
+    root: saved?.root || await selectedConnectorRoot(),
+    port: localPort,
+    error: universalConnectorLastError,
+    message: running ? 'Stable installation endpoint connected'
+      : universalConnectorStartPromise ? 'Connecting this installation to the managed relay'
+      : endpoint ? 'Stable URL assigned; waiting for this PC to connect'
+      : universalConnectorLastError || 'Managed relay address is not configured in this build',
+  };
+}
+function runUniversalConnectorPowerShell(scriptName, args = []) {
+  if (process.platform !== 'win32') return Promise.reject(new Error('The managed Cloudflare named-tunnel launcher is currently supported on Windows only.'));
+  const scriptPath = universalConnectorResourcePath(scriptName);
+  if (!fs.existsSync(scriptPath)) return Promise.reject(new Error('The packaged connector helper is missing: ' + scriptName + '. Rebuild ForgeLink to include it.'));
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return new Promise((resolve, reject) => {
+    const child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args], {
+      cwd: path.dirname(scriptPath),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (scriptName === 'start-universal-ai-connector.ps1') universalConnectorStartChild = child;
+    let stdout = '';
+    let stderr = '';
+    const append = (current, chunk) => (current + chunk.toString()).slice(-12000);
+    child.stdout.on('data', (chunk) => { stdout = append(stdout, chunk); });
+    child.stderr.on('data', (chunk) => { stderr = append(stderr, chunk); });
+    child.once('error', (error) => reject(new Error('Could not start the connector helper: ' + (error?.message || 'process launch failed'))));
+    child.once('close', (code) => {
+      if (universalConnectorStartChild === child) universalConnectorStartChild = null;
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error((stderr || stdout || ('Connector helper exited with code ' + code)).trim().slice(-1800)));
+    });
+  });
+}
+async function connectorDelay(ms) { return await new Promise((resolve) => setTimeout(resolve, ms)); }
+
+async function isLocalOAuthReady() {
+  try {
+    const response = await fetch('http://127.0.0.1:24026/.well-known/oauth-authorization-server', { signal: AbortSignal.timeout(1800) });
+    if (!response.ok) return false;
+    const metadata = await response.json();
+    const scopes = Array.isArray(metadata.scopes_supported) ? metadata.scopes_supported : [];
+    const grants = Array.isArray(metadata.grant_types_supported) ? metadata.grant_types_supported : [];
+    const pkce = Array.isArray(metadata.code_challenge_methods_supported) && metadata.code_challenge_methods_supported.includes('S256');
+    const authEndpoints = ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'].every((key) => {
+      try { const url = new URL(metadata[key]); return url.protocol === 'http:' || url.protocol === 'https:'; } catch { return false; }
+    });
+    return pkce && authEndpoints && scopes.includes('files:read') && scopes.includes('files:write')
+      && scopes.includes('offline_access') && grants.includes('authorization_code') && grants.includes('refresh_token');
+  } catch { return false; }
+}
+
+async function managedConnectorBackendPid(port = 24026) {
+  try {
+    const dashboardPort = Number(port) + 1;
+    const response = await fetch(`http://127.0.0.1:${dashboardPort}/dashboard/api/status`, { signal: AbortSignal.timeout(1200) });
+    if (!response.ok) return null;
+    const payload = await response.json();
+    const pid = Number(payload?.pid);
+    return Number.isInteger(pid) && pid > 0 && isProcessAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+async function refreshManagedConnectorServerStatus(saved, port = 24026) {
+  const pid = await managedConnectorBackendPid(port);
+  if (!pid || !saved?.oauthVerified) return saved;
+  const refreshed = {
+    ...saved,
+    serverPid: pid,
+    serverStartedAtUtc: new Date().toISOString(),
+    port: Number(port),
+    oauthVerified: true,
+  };
+  await writeUniversalConnectorProtectedFile(universalConnectorStatusPath(), JSON.stringify(refreshed, null, 2));
+  return refreshed;
+}
+
+function spawnManagedConnectorUtility(scriptPath, args, env, logPrefix, serviceName) {
+  const dataDir = universalConnectorDataDir();
+  const stdout = fs.createWriteStream(path.join(dataDir, logPrefix + '.out.log'), { flags: 'a' });
+  const stderr = fs.createWriteStream(path.join(dataDir, logPrefix + '.err.log'), { flags: 'a' });
+  const child = utilityProcess.fork(scriptPath, args, { env, stdio: 'pipe', serviceName });
+  child.stdout?.pipe(stdout);
+  child.stderr?.pipe(stderr);
+  child.once('exit', () => { stdout.end(); stderr.end(); });
+  return child;
+}
+
+async function syncUniversalConnectorAccessConfig(overrideAccess = null) {
+  try {
+    const dataDir = universalConnectorDataDir();
+    await fsp.mkdir(dataDir, { recursive: true });
+    const primaryAccess = overrideAccess || await readJson(dataPath('access-config.json'), null);
+    if (!primaryAccess || typeof primaryAccess !== 'object') return false;
+    const targetPath = path.join(dataDir, 'access-config.json');
+    const existing = await readJson(targetPath, {});
+    const merged = {
+      ...existing,
+      allowedRoots: Array.isArray(primaryAccess.allowedRoots) && primaryAccess.allowedRoots.length
+        ? primaryAccess.allowedRoots
+        : (process.platform === 'darwin' ? [] : (existing.allowedRoots || [legacyConnectorRoot])),
+      readOnlyRoots: Array.isArray(primaryAccess.readOnlyRoots) ? primaryAccess.readOnlyRoots : (existing.readOnlyRoots || []),
+      terminalMode: normalizeTerminalMode(primaryAccess.terminalMode ?? existing.terminalMode),
+      systemControlMode: normalizeSystemControlMode(primaryAccess.systemControlMode ?? existing.systemControlMode),
+      automationMode: normalizeAutomationMode(primaryAccess.automationMode ?? existing.automationMode),
+    };
+    await writeUniversalConnectorProtectedFile(targetPath, JSON.stringify(merged, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureUniversalConnectorLocalServer(identity, root) {
+  const dataDir = universalConnectorDataDir();
+  await fsp.mkdir(dataDir, { recursive: true });
+  await protectUniversalConnectorPath(dataDir, true);
+  const accessSynced = await syncUniversalConnectorAccessConfig();
+  if (process.platform === 'darwin' && !accessSynced) throw new Error('Save your workspace access settings before starting the connector.');
+  let previous = await readJson(universalConnectorStatusPath(), null);
+  let previousServerAlive = Boolean(previous?.oauthVerified === true && isProcessAlive(previous.serverPid)
+    && await isPortListening(Number(previous.port || 24026)));
+  if (!previousServerAlive && previous?.oauthVerified === true && await isPortListening(Number(previous.port || 24026)) && await isLocalOAuthReady()) {
+    previous = await refreshManagedConnectorServerStatus(previous, Number(previous.port || 24026));
+    previousServerAlive = Boolean(previous?.oauthVerified === true && isProcessAlive(previous.serverPid));
+  }
+  const publicBaseUrl = identity.relayOrigin + '/i/' + encodeCompactInstallationId(identity.installationId);
+  let password = '';
+  try { password = (await fsp.readFile(universalConnectorPasswordPath(), 'utf8')).trim(); }
+  catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  if (!password) {
+    try { password = (await fsp.readFile(universalConnectorActivePasswordPath(), 'utf8')).trim(); }
+    catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  }
+  if (!password) {
+    if (previousServerAlive) throw new Error('The local OAuth password is missing while the existing MCP server is still running. The existing service was left untouched.');
+    password = crypto.randomBytes(32).toString('base64url');
+  }
+  if (password.length < 20 || /[\r\n]/.test(password)) throw new Error('The saved local OAuth password is invalid. It was not replaced.');
+  await writeUniversalConnectorProtectedFile(universalConnectorPasswordPath(), password);
+  await writeUniversalConnectorProtectedFile(universalConnectorActivePasswordPath(), password);
+  const envText = [
+    '# Managed local ForgeLink MCP runtime. Credentials remain on this device.',
+    'ALLOWED_ROOT=' + root,
+    'PORT=24026',
+    'DASHBOARD_PORT=24027',
+    'PUBLIC_URL=' + publicBaseUrl,
+    'OAUTH_LOGIN_PASSWORD=' + password,
+    'NO_AUTH=0',
+  ].join('\n') + '\n';
+  await writeUniversalConnectorProtectedFile(path.join(dataDir, '.env'), envText);
+
+  const previousServerMatchesPublicBase = previousServerAlive && previous?.serverPublicBaseUrl === publicBaseUrl;
+  if (previousServerAlive && !previousServerMatchesPublicBase) {
+    // A legacy Quick Tunnel uses different OAuth metadata. Replace it only after this install enrolled with the managed relay.
+    if (process.platform !== 'win32') throw new Error('The running OAuth service belongs to a different endpoint. Quit that instance before starting this connector.');
+    await runUniversalConnectorPowerShell('stop-universal-ai-connector.ps1');
+    previousServerAlive = false;
+  }
+  if (previousServerAlive) {
+    if (!(await isLocalOAuthReady())) throw new Error('The existing local MCP listener failed OAuth discovery. The existing service was left untouched.');
+    return { status: previous, password, reused: true };
+  }
+  if (await isPortListening(24026)) throw new Error('Port 24026 is already used by an unverified process. ForgeLink left that process untouched.');
+  if (await isPortListening(24027)) throw new Error('Port 24027 is already used by another process. ForgeLink left that process untouched.');
+
+  const env = {
+    ...process.env,
+    MCP_DATA_DIR: dataDir,
+    MCP_ASSET_DIR: app.isPackaged ? process.resourcesPath : app.getAppPath(),
+    PORT: '24026',
+    DASHBOARD_PORT: '24027',
+    ALLOWED_ROOT: root,
+    PUBLIC_URL: publicBaseUrl,
+    OAUTH_LOGIN_PASSWORD: password,
+    NO_AUTH: '0',
+    FORGELINK_MANAGED_CONNECTOR_STATUS_FILE: universalConnectorStatusPath(),
+  };
+  const child = spawnManagedConnectorUtility(serverScriptPath(), ['--public-url=' + publicBaseUrl], env, 'server', 'ForgeLink managed public MCP');
+  universalConnectorServerProcess = child;
+  let exited = false;
+  child.once('exit', () => { exited = true; if (universalConnectorServerProcess === child) universalConnectorServerProcess = null; });
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (exited) throw new Error('The local OAuth MCP server exited during startup. Check the private server logs in the connector data directory.');
+    if (await isPortListening(24026) && await isLocalOAuthReady()) {
+      const now = new Date().toISOString();
+      const status = {
+        ...(previous || {}),
+        endpoint: 'http://127.0.0.1:24026/mcp',
+        publicUrl: 'http://127.0.0.1:24026',
+        root,
+        port: 24026,
+        serverPid: child.pid,
+        serverStartedAtUtc: now,
+        serverPath: serverScriptPath(),
+        serverPublicBaseUrl: publicBaseUrl,
+        oauthVerified: true,
+      };
+      await writeUniversalConnectorProtectedFile(universalConnectorStatusPath(), JSON.stringify(status, null, 2));
+      return { status, password, reused: false };
+    }
+    await connectorDelay(300);
+  }
+  try { child.kill(); } catch {}
+  throw new Error('The local MCP server did not pass OAuth readiness checks within 30 seconds. Check the private server logs.');
+}
+
+async function startManagedRelayAgent(identity) {
+  if (universalRelayAgentProcess && isProcessAlive(universalRelayAgentProcess.pid)) return universalRelayAgentProcess;
+  const script = universalConnectorResourcePath(path.join('relay', 'agent.mjs'));
+  if (!fs.existsSync(script)) throw new Error('The managed relay agent is missing from this installer. Rebuild ForgeLink with the relay runtime included.');
+  const env = { ...process.env, FORGELINK_RELAY_AGENT_CONFIG: universalConnectorAgentConfigPath() };
+  const agent = spawnManagedConnectorUtility(script, [], env, 'relay-agent', 'ForgeLink managed relay agent');
+  universalRelayAgentProcess = agent;
+  agent.once('exit', () => { if (universalRelayAgentProcess === agent) universalRelayAgentProcess = null; });
+  return agent;
+}
+
+async function isStableRelayPublicEndpointReady(identity) {
+  const origin = identity.relayOrigin;
+  const id = identity.installationId;
+  const expectedEndpoint = buildInstallationEndpoint(origin, id);
+  try {
+    const compactId = encodeCompactInstallationId(id);
+    const resourceResponse = await fetch(origin + '/.well-known/oauth-protected-resource/i/' + compactId + '/mcp', { signal: AbortSignal.timeout(2500) });
+    const authorizationResponse = await fetch(origin + '/.well-known/oauth-authorization-server/i/' + compactId, { signal: AbortSignal.timeout(2500) });
+    if (!resourceResponse.ok || !authorizationResponse.ok) return false;
+    const resource = await resourceResponse.json();
+    const authorization = await authorizationResponse.json();
+    const prefix = origin + '/i/' + compactId;
+    const scopes = Array.isArray(authorization.scopes_supported) ? authorization.scopes_supported : [];
+    const methods = Array.isArray(authorization.code_challenge_methods_supported) ? authorization.code_challenge_methods_supported : [];
+    return resource.resource === expectedEndpoint
+      && Array.isArray(resource.authorization_servers) && resource.authorization_servers.includes(prefix)
+      && authorization.issuer === prefix
+      && authorization.authorization_endpoint === prefix + '/authorize'
+      && authorization.token_endpoint === prefix + '/token'
+      && authorization.registration_endpoint === prefix + '/register'
+      && methods.includes('S256') && scopes.includes('files:read') && scopes.includes('files:write')
+      && scopes.includes('offline_access')
+      && Array.isArray(authorization.grant_types_supported)
+      && authorization.grant_types_supported.includes('authorization_code')
+      && authorization.grant_types_supported.includes('refresh_token');
+  } catch { return false; }
+}
+
+async function waitForStableRelay(identity, timeoutMs = 40000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const status = await readJson(universalConnectorAgentStatusPath(), null);
+    if (status && isRelayAgentFresh(status, identity.installationId) && isProcessAlive(status.pid)
+        && await isStableRelayPublicEndpointReady(identity)) return status;
+    await connectorDelay(400);
+  }
+  return null;
+}
+
+async function startUniversalConnector() {
+  if (!managedRelaySupported) throw new Error('The managed public endpoint requires macOS or Windows.');
+  if (universalConnectorStartPromise) return await universalConnectorStartPromise;
+  universalConnectorManuallyStopped = false;
+  const work = (async () => {
+    universalConnectorLastError = null;
+    try {
+      // Resolve the publisher-managed relay before touching any current service.
+      const relayOrigin = await readManagedRelayOrigin();
+      const root = await selectedConnectorRoot();
+      if (!root) throw new Error('Choose and save a workspace folder in Settings before starting the public endpoint.');
+      const identity = await getOrCreateUniversalConnectorIdentity(relayOrigin, { create: true });
+      const current = await getUniversalConnectorStatus();
+      if (current.running) {
+        await syncManagedUniversalClients(current.endpoint);
+        return { ok: true, status: current };
+      }
+      const local = await ensureUniversalConnectorLocalServer(identity, root);
+      await startManagedRelayAgent(identity);
+      const relayAgentStatus = await waitForStableRelay(identity);
+      if (!relayAgentStatus) {
+        throw new Error('This installation has a stable URL assigned, but the relay is not connected yet. ForgeLink will retry in the background; the existing endpoint was not deliberately stopped.');
+      }
+      const endpoint = buildInstallationEndpoint(relayOrigin, identity.installationId);
+      const publicUrl = relayOrigin + '/i/' + encodeCompactInstallationId(identity.installationId);
+      const oldStatus = await readJson(universalConnectorStatusPath(), null);
+      const stableStatus = {
+        ...(oldStatus || local.status || {}),
+        endpoint,
+        publicUrl,
+        root,
+        port: 24026,
+        serverPid: local.status.serverPid,
+        serverStartedAtUtc: local.status.serverStartedAtUtc,
+        serverPath: local.status.serverPath,
+        oauthVerified: true,
+        installationId: identity.installationId,
+        relayOrigin,
+        relayAgentPid: relayAgentStatus.pid,
+      };
+      await writeUniversalConnectorProtectedFile(universalConnectorStatusPath(), JSON.stringify(stableStatus, null, 2));
+      await writeUniversalConnectorProtectedFile(universalConnectorActivePasswordPath(), local.password);
+      await syncManagedUniversalClients(endpoint);
+      universalConnectorLastError = null;
+      return { ok: true, status: await getUniversalConnectorStatus() };
+    } catch (error) {
+      universalConnectorLastError = publicError(error);
+      throw error;
+    }
+  })();
+  universalConnectorStartPromise = work;
+  try { return await work; }
+  finally { if (universalConnectorStartPromise === work) universalConnectorStartPromise = null; }
+}
+async function stopUniversalConnector() {
+  if (!managedRelaySupported) throw new Error('The managed public endpoint requires macOS or Windows.');
+  if (universalConnectorStartPromise) throw new Error('The public endpoint is still starting. Stop it after startup completes.');
+  universalConnectorManuallyStopped = true;
+  const agent = universalRelayAgentProcess;
+  const server = universalConnectorServerProcess;
+  universalRelayAgentProcess = null;
+  universalConnectorServerProcess = null;
+  try { if (agent) agent.kill(); } catch {}
+  try { if (server) server.kill(); } catch {}
+  if (process.platform === 'darwin') {
+    const deadline = Date.now() + 5000;
+    while (await isPortListening(24026) && Date.now() < deadline) await connectorDelay(120);
+    if (await isPortListening(24026)) throw new Error('The OAuth service is still running. Quit its owning instance and try again.');
+    await fsp.rm(universalConnectorStatusPath(), { force: true });
+  }
+  if (process.platform === 'win32' && fs.existsSync(universalConnectorStatusPath())) {
+    await runUniversalConnectorPowerShell('stop-universal-ai-connector.ps1');
+  } else {
+    await fsp.rm(universalConnectorAgentStatusPath(), { force: true }).catch(() => {});
+    await fsp.rm(universalConnectorActivePasswordPath(), { force: true }).catch(() => {});
+  }
+  await syncManagedUniversalClients('http://127.0.0.1:24024/mcp');
+  universalConnectorLastError = null;
+  return { ok: true, status: await getUniversalConnectorStatus() };
+}
+
+async function reconcileUniversalConnectorHealth() {
+  if (universalConnectorHealthInFlight || universalConnectorManuallyStopped || isQuitting || !managedRelaySupported) return;
+  universalConnectorHealthInFlight = true;
+  try {
+    const config = await readJson(dataPath('universal-connector-config.json'), { autoStart: true });
+    if (config?.autoStart === false) return;
+    const status = await getUniversalConnectorStatus();
+    if (status.running || universalConnectorStartPromise) return;
+    await startUniversalConnector();
+  } catch (error) {
+    // The next bounded check retries with the persisted installation identity.
+    universalConnectorLastError = publicError(error);
+  } finally {
+    universalConnectorHealthInFlight = false;
+  }
+}
+
+function startUniversalConnectorHealthMonitor() {
+  if (universalConnectorHealthTimer) clearInterval(universalConnectorHealthTimer);
+  universalConnectorHealthTimer = setInterval(() => { void reconcileUniversalConnectorHealth(); }, UNIVERSAL_CONNECTOR_HEALTH_INTERVAL_MS);
+  universalConnectorHealthTimer.unref?.();
+  void reconcileUniversalConnectorHealth();
+}
+
+function stopUniversalConnectorHealthMonitor() {
+  if (universalConnectorHealthTimer) clearInterval(universalConnectorHealthTimer);
+  universalConnectorHealthTimer = undefined;
+}
+async function getUniversalConnectorCredentials() {
+  const status = await getUniversalConnectorStatus();
+  if (!status.localServiceRunning) throw new Error('Start the managed endpoint before revealing its OAuth password.');
+  const password = (await fsp.readFile(universalConnectorActivePasswordPath(), 'utf8')).trim();
+  if (!password) throw new Error('The local OAuth password is not available yet. Start the managed endpoint first.');
+  return { ok: true, endpoint: status.endpoint, password };
+}
+async function protectUniversalConnectorPath(target, isDirectory = false) {
+  if (process.platform === 'win32') {
+    const identityResult = spawnSync('whoami.exe', [], { encoding: 'utf8', windowsHide: true });
+    const identity = String(identityResult.stdout || '').trim();
+    if (identityResult.status !== 0 || !identity || /[\r\n]/.test(identity)) throw new Error('Could not resolve the current Windows identity to protect connector secrets.');
+    const permission = isDirectory ? `${identity}:(OI)(CI)F` : `${identity}:(F)`;
+    const result = spawnSync('icacls.exe', [target, '/inheritance:r', '/grant:r', permission], { encoding: 'utf8', windowsHide: true });
+    if (result.status !== 0) throw new Error('Could not restrict access to the connector configuration. Check Windows file permissions.');
+  } else {
+    await fsp.chmod(target, isDirectory ? 0o700 : 0o600);
+  }
+}
+async function writeUniversalConnectorProtectedFile(target, content) {
+  const directory = path.dirname(target);
+  await fsp.mkdir(directory, { recursive: true });
+  await protectUniversalConnectorPath(directory, true);
+  await fsp.writeFile(target, content, { encoding: 'utf8', mode: 0o600 });
+  await protectUniversalConnectorPath(target, false);
+}
+async function getUniversalConnectorSettings() {
+  const status = await getUniversalConnectorStatus();
+  return {
+    ok: true,
+    managed: true,
+    publicUrl: status.publicUrl || '',
+    tokenConfigured: false,
+    passwordConfigured: fs.existsSync(universalConnectorPasswordPath()),
+    installationId: status.installationId || null,
+  };
+}
+async function saveUniversalConnectorSettings() {
+  throw new Error('ForgeLink assigns and manages the stable URL for this installation. End users do not configure a domain or tunnel token.');
+}
+async function setUniversalConnectorAutoStart(enabled) {
+  const autoStart = enabled === true;
+  const current = await readJson(dataPath('universal-connector-config.json'), { version: 1, managedClients: {} });
+  await writeJson(dataPath('universal-connector-config.json'), { ...current, version: 1, autoStart });
+  return { ok: true, status: await getUniversalConnectorStatus() };
+}
+
+async function getUniversalConnectorClientsStatus() {
+  const config = await readJson(dataPath('universal-connector-config.json'), { version: 1, managedClients: {} });
+  return await Promise.all(MANAGED_LOCAL_MCP_CLIENTS.map(async (client) => {
+    try {
+      return await inspectLocalMcpClient({
+        clientId: client.id,
+        managedByForgeLink: config.managedClients?.[client.id] === true,
+      });
+    } catch (error) {
+      return { id: client.id, name: client.name, configured: false, conflict: false, configPath: null, error: publicError(error) };
+    }
+  }));
+}
+
+async function fetchConnectedAccountsFromPort(port) {
+  try {
+    const response = await requestDashboardApi({ path: '/connected-accounts', method: 'GET' }, { port, timeoutMs: 2000 });
+    if (!response?.ok) return [];
+    const parsed = JSON.parse(response.bodyText || '{}');
+    return Array.isArray(parsed.accounts) ? parsed.accounts.map((item) => ({ ...item, dashboardPort: port })) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getConnectedAccounts() {
+  const [primaryAccounts, universalListening, localClients] = await Promise.all([
+    fetchConnectedAccountsFromPort(DASHBOARD_PORT),
+    isPortListening(24027),
+    getUniversalConnectorClientsStatus().catch(() => []),
+  ]);
+  const universalAccounts = universalListening ? await fetchConnectedAccountsFromPort(24027) : [];
+  const merged = [];
+  const seenIds = new Set();
+
+  for (const account of [...universalAccounts, ...primaryAccounts]) {
+    if (!account || !account.id || seenIds.has(account.id)) continue;
+    seenIds.add(account.id);
+    merged.push(account);
+  }
+
+  for (const client of localClients) {
+    if (!client || !client.configured) continue;
+    const providerId = mapLocalClientIdToProviderId(client.id);
+    const provider = ACCOUNT_PROVIDERS[providerId] || ACCOUNT_PROVIDERS.other;
+    const id = `local:${client.id}`;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    merged.push({
+      id,
+      source: 'local-config',
+      revocable: true,
+      localClientId: client.id,
+      providerId: provider.id,
+      providerName: provider.name,
+      vendor: provider.vendor,
+      accent: provider.accent,
+      accountLabel: client.name || provider.name,
+      clientId: null,
+      clientName: client.name || null,
+      clientVersion: null,
+      connectionType: 'Local Client Config',
+      transport: client.endpoint && client.endpoint.startsWith('https://') ? 'HTTPS + OAuth' : 'Local HTTP MCP',
+      status: 'configured',
+      scopes: ['local:mcp'],
+      redirectHosts: [],
+      endpoint: client.endpoint || null,
+      configPath: client.configPath || null,
+      authorizedAt: null,
+      lastSeenAt: null,
+      tokenExpiresAt: null,
+      refreshExpiresAt: null,
+      requestCount: 0,
+      lastMethod: null,
+      lastTool: null,
+      userAgent: null,
+    });
+  }
+
+  return {
+    accounts: merged,
+    summary: summarizeConnectedAccounts(merged),
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function setUniversalConnectorClient(input) {
+  const clientId = String(input?.clientId || '');
+  const enabled = input?.enabled === true;
+  const connectorStatus = await getUniversalConnectorStatus();
+  const endpoint = String(input?.endpoint || connectorStatus.endpoint || 'http://127.0.0.1:24024/mcp');
+  const current = await readJson(dataPath('universal-connector-config.json'), { version: 1, managedClients: {} });
+  const wasManaged = current.managedClients?.[clientId] === true;
+  const result = await setLocalMcpClientEnabled({
+    clientId,
+    endpoint,
+    enabled,
+    managedByForgeLink: wasManaged,
+  });
+  const managedClients = { ...(current.managedClients || {}) };
+  if (enabled) managedClients[clientId] = true;
+  else delete managedClients[clientId];
+  await writeJson(dataPath('universal-connector-config.json'), {
+    ...current,
+    version: 1,
+    managedClients,
+  });
+  const clientStatus = await inspectLocalMcpClient({ clientId, managedByForgeLink: enabled });
+  return { ok: true, client: clientStatus, priorResult: result };
+}
+
+async function syncManagedUniversalClients(endpoint) {
+  const config = await readJson(dataPath('universal-connector-config.json'), { version: 1, managedClients: {} });
+  for (const client of MANAGED_LOCAL_MCP_CLIENTS) {
+    if (config.managedClients?.[client.id] !== true) continue;
+    try {
+      await setLocalMcpClientEnabled({
+        clientId: client.id,
+        endpoint,
+        enabled: true,
+        managedByForgeLink: true,
+      });
+    } catch (error) {
+      console.warn('[ForgeLink] Could not refresh the managed ' + client.name + ' endpoint:', publicError(error));
+    }
+  }
 }
 
 function publicError(error) {
@@ -227,6 +936,7 @@ async function stopBackendOnly() {
     try { backendProcess.kill(); } catch {}
   }
   backendProcess = undefined;
+  if (ownedBackendPid && process.platform === 'darwin') await waitForBackendStopped(4000);
   await ensureBackendPortsFree(2000);
 }
 
@@ -315,7 +1025,7 @@ function publishStatus(state, message, detail = '', health = {}) {
 }
 
 async function readJson(filename, fallback = null) {
-  try { return JSON.parse(await fsp.readFile(filename, 'utf8')); } catch { return fallback; }
+  try { return JSON.parse((await fsp.readFile(filename, 'utf8')).replace(/^\uFEFF/, '')); } catch { return fallback; }
 }
 
 async function readBackendRestartStatus() {
@@ -415,6 +1125,7 @@ async function findLegacyConnectionState() {
 }
 
 async function readLegacyRuntimeKey() {
+  if (process.platform !== 'win32') return '';
   const keyCandidates = [
     path.join(app.getPath('appData'), 'tunnel-client', 'api-key.dpapi'),
     path.join(os.homedir(), '.mcp-filesystem-chatgpt', 'tunnel-client-data', 'api-key.dpapi'),
@@ -453,9 +1164,31 @@ async function loadConnectionState() {
   let rawConfig = await readJson(dataPath('desktop-config.json'), null);
   let rawSecrets = await readJson(dataPath('desktop-secrets.json'), null);
   let config = normalizeConfiguration(rawConfig);
+  let secrets = normalizeSecrets(rawSecrets, config.connections);
+  if (IS_DEV_STANDALONE) {
+    // A development profile must never migrate the installed app's tunnel IDs,
+    // encrypted account credentials or broad filesystem grants.
+    if (!rawConfig || config.connections.length) {
+      config = normalizeConfiguration({
+        ...config,
+        allowedRoots: [app.getAppPath()],
+        connections: [],
+        terminalMode: 'off',
+        systemControlMode: 'off',
+        headlessBackground: false,
+        launchAtLogin: false,
+        browserAgentEnabled: false,
+      });
+      secrets = normalizeSecrets(null, []);
+      await writeJson(dataPath('desktop-config.json'), config);
+      await writeJson(dataPath('desktop-secrets.json'), secrets);
+    }
+    cachedHeadlessBackground = config.headlessBackground === true;
+    cachedAutomationMode = isHeadless ? 'headless' : normalizeAutomationMode(config.automationMode);
+    return { config, secrets };
+  }
   cachedHeadlessBackground = config.headlessBackground === true;
   cachedAutomationMode = isHeadless ? 'headless' : normalizeAutomationMode(config.automationMode);
-  let secrets = normalizeSecrets(rawSecrets, config.connections);
 
   // ForgeLink was renamed from the previous desktop app. Preserve the old
   // tunnel/account profile automatically instead of presenting a blank setup.
@@ -579,11 +1312,12 @@ async function saveSharedConfiguration(input) {
   await Promise.all([
     writeJson(dataPath('desktop-config.json'), nextConfig),
     writeJson(dataPath('access-config.json'), access),
+    syncUniversalConnectorAccessConfig(access),
     fsp.writeFile(dataPath('.env'), env, { mode: 0o600 }),
   ]);
   for (const root of uniqueRoots) approvedDriveRoots.delete(rootKey(root));
   applyLaunchAtLogin(nextConfig.launchAtLogin);
-  if (wasRunning) await startRuntime();
+  if (wasRunning || process.platform === 'darwin') await startRuntime();
   return { configuration: sanitizeConfiguration(nextConfig, Object.fromEntries(tunnelRuntime)) };
 }
 
@@ -648,7 +1382,7 @@ async function deleteConnection(id) {
     writeJson(dataPath('desktop-secrets.json'), nextSecrets),
     fsp.rm(profilePath, { force: true }),
   ]);
-  if (wasRunning && nextConfig.connections.some((connection) => connection.enabled)) {
+  if (wasRunning && (process.platform === 'darwin' || nextConfig.connections.some((connection) => connection.enabled))) {
     try { await startRuntime(); } catch (error) { publishStatus('error', 'The remaining tunnel profiles were saved, but reconnection failed.', publicError(error)); }
   }
   return { configuration: sanitizeConfiguration(nextConfig, Object.fromEntries(tunnelRuntime)) };
@@ -666,7 +1400,7 @@ async function setConnectionEnabled(id, enabled) {
     connections: config.connections.map((connection) => connection.id === target.id ? { ...connection, enabled: enabled === true, updatedAt: Date.now() } : connection),
   };
   await writeJson(dataPath('desktop-config.json'), nextConfig);
-  if (wasRunning && nextConfig.connections.some((connection) => connection.enabled)) await startRuntime();
+  if (wasRunning && (process.platform === 'darwin' || nextConfig.connections.some((connection) => connection.enabled))) await startRuntime();
   return { configuration: sanitizeConfiguration(nextConfig, Object.fromEntries(tunnelRuntime)), status: runtimeStatus };
 }
 
@@ -712,6 +1446,10 @@ async function writeBackendBootstrap(env) {
     'NO_AUTH','PUBLIC_URL','FORGELINK_SERVER_SCRIPT','FORGELINK_NODE_EXE',
     'ELECTRON_RUN_AS_NODE','FORGELINK_ENV_FILE','FORGELINK_SERVER_OUT','FORGELINK_SERVER_ERR',
     'FORGELINK_LOCAL_SECURITY_MAINTENANCE','FORGELINK_LOCAL_SECURITY_MAINTENANCE_EXPIRES_AT',
+    'FORGELINK_WORKSPACE_AGENTS','FORGELINK_WORKSPACE_AGENT_ACCESS_TOKEN',
+    'FORGELINK_WORKSPACE_AGENT_TRIGGER_ID','FORGELINK_WORKSPACE_AGENT_TRIGGER_IDS',
+    'FORGELINK_WORKSPACE_AGENT_API_BASE','FORGELINK_WORKSPACE_AGENT_POLL_MS',
+    'FORGELINK_WORKSPACE_AGENT_MAX_WAIT_MS',
   ];
   const payload = Object.fromEntries(keys.filter((key) => lifecycleEnv[key] != null).map((key) => [key, String(lifecycleEnv[key])]));
   const file = dataPath(`backend-bootstrap-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`);
@@ -845,16 +1583,11 @@ async function ensureBackendPortsFree(timeoutMs = 5000) {
     try { backendProcess.kill(); } catch {}
     backendProcess = undefined;
   }
-  if (process.platform === 'win32') {
-    for (const port of [PORT, DASHBOARD_PORT]) {
-      try {
-        const cmd = `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`;
-        const res = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 3000 });
-        const pid = parseInt(res.stdout?.trim() || '', 10);
-        if (pid && pid > 0 && pid !== process.pid) {
-          spawnSync('taskkill.exe', ['/PID', String(pid), '/F', '/T'], { stdio: 'ignore', timeout: 3000 });
-        }
-      } catch {}
+  // Never terminate another process simply because it owns an endpoint.
+  // This also prevents development launches from killing the installed MCP service.
+  for (const port of [PORT, DASHBOARD_PORT]) {
+    if (await isPortListening(port)) {
+      throw new Error(`Local service port ${port} is already occupied. Stop the owning instance or use the isolated development profile.`);
     }
   }
   const deadline = Date.now() + timeoutMs;
@@ -1041,8 +1774,21 @@ async function reconcileRuntimeHealth({ force = false } = {}) {
   try {
     const { config } = await loadConnectionState();
 
-    const enabledConnections = config.connections.filter((connection) => connection.enabled);
+    const enabledConnections = IS_DEV_STANDALONE ? [] : config.connections.filter((connection) => connection.enabled);
     if (!enabledConnections.length) {
+      if (IS_DEV_STANDALONE || process.platform === 'darwin') {
+        const backend = await probeMcpBackend();
+        const ready = backend.healthy;
+        if (force || runtimeStatus.state !== (ready ? 'running' : 'stopped')) {
+          publishStatus(ready ? 'running' : 'stopped', ready ? 'Local MCP service ready' : 'Local MCP service offline',
+            'Local clients connect to the loopback MCP endpoint.', {
+              checkedAt: new Date().toISOString(),
+              backend: { healthy: ready, status: backend.status ?? null, latencyMs: backend.latencyMs },
+              connections: {},
+            });
+        }
+        return runtimeStatus;
+      }
       if (force || runtimeStatus.state !== 'stopped') publishStatus('stopped', 'No enabled ChatGPT tunnel connections.', 'Add and enable a tunnel profile.');
       return runtimeStatus;
     }
@@ -1255,7 +2001,45 @@ async function detectExistingTransport() {
   };
 }
 
+
+let devRuntimeStartPromise = null;
+async function startDevLocalRuntime() {
+  if (!IS_DEV_STANDALONE) throw new Error('The local-only developer service is available only in development.');
+  if (devRuntimeStartPromise) return devRuntimeStartPromise;
+  devRuntimeStartPromise = (async () => {
+    if (backendProcess && (await probeMcpBackend()).healthy) return runtimeStatus;
+    accessPromptToken = crypto.randomBytes(32).toString('hex');
+    const env = applyLocalSecurityMaintenanceEnv({
+      ...process.env,
+      MCP_ACCESS_PROMPT_TOKEN: accessPromptToken,
+      MCP_DATA_DIR: app.getPath('userData'),
+      MCP_ASSET_DIR: app.getAppPath(),
+      ALLOWED_ROOT: app.getAppPath(),
+      PORT: String(PORT),
+      DASHBOARD_PORT: String(DASHBOARD_PORT),
+      FORGELINK_BROWSER_AGENT_PORT: String(BROWSER_AGENT_PORT),
+      NO_AUTH: '1',
+      PUBLIC_URL: 'http://localhost:' + PORT,
+    }, localSecurityMaintenanceState());
+    delete env.OPENAI_API_KEY;
+    publishStatus('starting', 'Starting local development MCP service…');
+    const pid = await startBackendAsCurrentUser(env);
+    canonicalRuntimeActive = true;
+    canonicalRuntimePid = pid;
+    canonicalRuntimeOwned = true;
+    publishStatus('running', 'Local ForgeLink development service ready', 'Local-only MCP and dashboard. Your installed ForgeLink connection is unchanged.', {
+      checkedAt: new Date().toISOString(),
+      backend: { healthy: true, status: 200 },
+      connections: {},
+    });
+    return runtimeStatus;
+  })();
+  try { return await devRuntimeStartPromise; }
+  finally { devRuntimeStartPromise = null; }
+}
+
 async function startRuntime() {
+  if (IS_DEV_STANDALONE) return startDevLocalRuntime();
   if (activeStartPromise) {
     return await activeStartPromise;
   }
@@ -1281,10 +2065,12 @@ async function startRuntimeWithLock() {
   if (runtimeStatus.state === 'running' && (await probeMcpBackend()).healthy) return runtimeStatus;
   const { config, secrets } = await loadConnectionState();
   const enabledConnections = config.connections.filter((connection) => connection.enabled);
-  if (!enabledConnections.length) throw new Error('Add and enable at least one ChatGPT tunnel connection first.');
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure system storage is not available. Sign in to your computer and try again.');
+  const localOnly = process.platform === 'darwin' && !enabledConnections.length;
+  if (process.platform === 'darwin' && !config.allowedRoots?.length) throw new Error('Choose and save a workspace folder in Settings first.');
+  if (!enabledConnections.length && !localOnly) throw new Error('Add and enable at least one ChatGPT tunnel connection first.');
+  if (!localOnly && !safeStorage.isEncryptionAvailable()) throw new Error('Secure system storage is not available. Sign in to your computer and try again.');
   const client = tunnelBinaryPath();
-  if (!fs.existsSync(client)) throw new Error('The secure tunnel component is missing. Reinstall the application.');
+  if (!localOnly && !fs.existsSync(client)) throw new Error('The secure tunnel component is missing. Reinstall the application.');
 
   // First detect an already-running backend. The backend is shared by all
   // ChatGPT accounts; each configured tunnel is still started independently
@@ -1302,6 +2088,7 @@ async function startRuntimeWithLock() {
     accessPromptToken = crypto.randomBytes(32).toString('hex');
     const commonEnv = applyLocalSecurityMaintenanceEnv({ ...process.env, MCP_ACCESS_PROMPT_TOKEN: accessPromptToken, MCP_DATA_DIR: app.getPath('userData'), MCP_ASSET_DIR: app.isPackaged ? process.resourcesPath : app.getAppPath(), PORT: String(PORT), DASHBOARD_PORT: String(DASHBOARD_PORT), NO_AUTH: '1', PUBLIC_URL: `http://localhost:${PORT}` }, localSecurityMaintenanceState());
     delete commonEnv.OPENAI_API_KEY;
+    if (process.platform === 'darwin') commonEnv.ALLOWED_ROOT = config.allowedRoots[0];
     // Older packaged backend bundles expect the desktop .env file to exist even
     // though the runtime configuration is supplied through the child environment.
     // Keep the app self-healing so a migrated/install-existing profile can start
@@ -1341,7 +2128,7 @@ async function startRuntimeWithLock() {
     canonicalRuntimePid = backendPid;
     canonicalRuntimeOwned = true;
     const survivingTunnel = await probeLoopback('/readyz', HEALTH_PORT);
-    if (survivingTunnel.healthy && survivingTunnel.body === 'ready') {
+    if (enabledConnections.length && survivingTunnel.healthy && survivingTunnel.body === 'ready') {
       existingCanonical = enabledConnections.find((connection) => Number(connection.healthPort) === HEALTH_PORT) || enabledConnections[0];
       tunnelRuntime.set(existingCanonical.id, {
         state: 'running',
@@ -1375,6 +2162,11 @@ async function startRuntimeWithLock() {
     }
   }
 
+  if (localOnly) {
+    publishStatus('running', 'Local MCP service ready', 'Connect local clients at http://127.0.0.1:' + PORT + '/mcp.');
+    startAccessPromptPolling();
+    return runtimeStatus;
+  }
   const profileDir = dataPath('tunnel-client-data', 'profiles');
   await fsp.mkdir(profileDir, { recursive: true });
   const reservedPorts = new Set();
@@ -1528,11 +2320,13 @@ async function stateForRenderer() {
     headlessBackground: cachedHeadlessBackground,
     isHeadless,
     maintenance: localSecurityMaintenanceState(),
+    browserAgent: isolatedBrowser ? await isolatedBrowser.status() : { online: false, enabled: false, error: browserEngineError },
   };
 }
 
 
 async function setLocalSafetyTrip(tripped, reason) {
+  if (tripped) isolatedBrowser?.closeAll();
   const wasRunning = runtimeIsActive();
   if (wasRunning) await stopRuntime();
   await writeJson(dataPath('safety-state.json'), {
@@ -1545,8 +2339,51 @@ async function setLocalSafetyTrip(tripped, reason) {
   return { ok: true, tripped: tripped === true, status };
 }
 
+function requireBrowserOwnerRenderer(event) {
+  const developmentUrl = typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined' ? MAIN_WINDOW_VITE_DEV_SERVER_URL : '';
+  if (!isTrustedDashboardRenderer(event, mainWindow, {
+    fallbackPath: rendererFallbackPath(),
+    developmentUrl,
+  })) throw new Error('Isolated browser owner controls require the trusted ForgeLink desktop.');
+}
+
 function registerIpc() {
   ipcMain.handle('app:get-state', stateForRenderer);
+  ipcMain.handle('browser-agent:status', async (event) => {
+    requireBrowserOwnerRenderer(event);
+    return isolatedBrowser ? isolatedBrowser.status() : { online: false, enabled: false, error: browserEngineError };
+  });
+  ipcMain.handle('browser-agent:set-enabled', async (event, enabled) => {
+    requireBrowserOwnerRenderer(event);
+    try {
+      const config = await loadConfiguration();
+      const next = enabled === true;
+      if (!next) isolatedBrowser?.closeAll();
+      await writeJson(dataPath('desktop-config.json'), { ...config, browserAgentEnabled: next });
+      return { ok: true, status: isolatedBrowser ? await isolatedBrowser.status() : { online: false, enabled: next, error: browserEngineError } };
+    } catch (error) { return { ok: false, error: publicError(error) }; }
+  });
+  ipcMain.handle('browser-agent:owner-action', async (event, input) => {
+    requireBrowserOwnerRenderer(event);
+    try {
+      if (!isolatedBrowser) throw new Error('Isolated browser engine has not started.');
+      if (!['reveal', 'hide', 'close_all', 'close', 'snapshot'].includes(input?.action)) throw new Error('Unknown local browser control.');
+      const result = ['close','snapshot'].includes(input.action)
+        ? await isolatedBrowser.run(input.action, { sessionId: input.sessionId })
+        : await isolatedBrowser.owner({ action: input.action, sessionId: input.sessionId });
+      return { ok: true, result };
+    } catch(error) { return { ok: false, error: publicError(error) }; }
+  });
+  ipcMain.handle('dashboard:request', async (event, request) => {
+    const developmentUrl = typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined'
+      ? MAIN_WINDOW_VITE_DEV_SERVER_URL
+      : '';
+    if (!isTrustedDashboardRenderer(event, mainWindow, {
+      fallbackPath: rendererFallbackPath(),
+      developmentUrl,
+    })) throw new Error('Dashboard API access is limited to the trusted ForgeLink renderer.');
+    return requestDashboardApi(request, { port: DASHBOARD_PORT });
+  });
   ipcMain.handle('folders:choose', async () => {
     const result = await dialog.showOpenDialog(mainWindow, { title: 'Choose folders ChatGPT may use', properties: ['openDirectory', 'multiSelections', 'createDirectory'] });
     if (result.canceled) return [];
@@ -1608,6 +2445,70 @@ function registerIpc() {
     catch (error) { publishStatus('error', publicError(error)); return { ok: false, error: publicError(error), status: runtimeStatus }; }
   });
   ipcMain.handle('runtime:stop', async () => ({ ok: true, status: await stopRuntime() }));
+  ipcMain.handle('universal-connector:status', async () => {
+    try { return await getUniversalConnectorStatus(); }
+    catch (error) { return { supported: managedRelaySupported, running: false, starting: Boolean(universalConnectorStartPromise), autoStart: true, endpoint: null, error: publicError(error) }; }
+  });
+  ipcMain.handle('universal-connector:start', async () => {
+    try { return await startUniversalConnector(); }
+    catch (error) { return { ok: false, error: publicError(error), status: await getUniversalConnectorStatus().catch(() => null) }; }
+  });
+  ipcMain.handle('universal-connector:stop', async () => {
+    try { return await stopUniversalConnector(); }
+    catch (error) { return { ok: false, error: publicError(error), status: await getUniversalConnectorStatus().catch(() => null) }; }
+  });
+  ipcMain.handle('universal-connector:credentials', async () => {
+    try { return await getUniversalConnectorCredentials(); }
+    catch (error) { return { ok: false, error: publicError(error) }; }
+  });
+  ipcMain.handle('universal-connector:settings', async () => {
+    try { return await getUniversalConnectorSettings(); }
+    catch (error) { return { ok: false, error: publicError(error), publicUrl: '', tokenConfigured: false, passwordConfigured: false }; }
+  });
+  ipcMain.handle('universal-connector:settings-save', async (_event, input) => {
+    try { return await saveUniversalConnectorSettings(input, { applyNow: input?.applyNow === true }); }
+    catch (error) { return { ok: false, error: publicError(error), status: await getUniversalConnectorStatus().catch(() => null) }; }
+  });
+  ipcMain.handle('universal-connector:auto-start', async (_event, enabled) => {
+    try { return await setUniversalConnectorAutoStart(enabled); }
+    catch (error) { return { ok: false, error: publicError(error) }; }
+  });
+  ipcMain.handle('universal-connector:clients-status', async () => {
+    try { return await getUniversalConnectorClientsStatus(); }
+    catch (error) { return []; }
+  });
+  ipcMain.handle('universal-connector:client-set', async (_event, input) => {
+    try { return await setUniversalConnectorClient(input); }
+    catch (error) { return { ok: false, error: publicError(error) }; }
+  });
+  ipcMain.handle('connected-accounts:list', async () => {
+    try { return await getConnectedAccounts(); }
+    catch (error) { return { accounts: [], summary: summarizeConnectedAccounts([]), error: publicError(error), timestamp: new Date().toISOString() }; }
+  });
+  ipcMain.handle('connected-accounts:revoke', async (_event, input) => {
+    try {
+      if (input?.localClientId) {
+        await setUniversalConnectorClient({ clientId: input.localClientId, enabled: false });
+        return { ok: true, accounts: await getConnectedAccounts() };
+      }
+      const clientId = String(input?.clientId || '').trim();
+      const targetPort = Number(input?.dashboardPort || DASHBOARD_PORT);
+      if (!clientId) throw new Error('A valid clientId is required.');
+      if (targetPort === DASHBOARD_PORT && accessPromptToken) {
+        const res = await requestDashboardApi({
+          path: '/connected-accounts/revoke',
+          method: 'POST',
+          headers: { 'x-forgelink-local-control': accessPromptToken },
+          body: JSON.stringify({ clientId }),
+        }, { port: targetPort });
+        if (!res.ok) throw new Error('Could not revoke this OAuth client.');
+        return { ok: true, accounts: await getConnectedAccounts() };
+      }
+      throw new Error('Revoking tokens on the standalone universal connector must be done from that service or by stopping the public endpoint.');
+    } catch (error) {
+      return { ok: false, error: publicError(error) };
+    }
+  });
   ipcMain.handle('safety:trip', async () => {
     try { return await setLocalSafetyTrip(true, 'Local owner emergency stop'); }
     catch (error) { return { ok: false, error: publicError(error) }; }
@@ -1666,6 +2567,7 @@ function registerIpc() {
       const nextConfig = { ...config, automationMode: normalized };
       await writeJson(dataPath('desktop-config.json'), nextConfig);
       cachedAutomationMode = normalized;
+      if (normalized === 'off') isolatedBrowser?.closeAll();
       const access = await readJson(dataPath('access-config.json'), null);
       if (access) {
         await writeJson(dataPath('access-config.json'), { ...access, automationMode: normalized });
@@ -1800,6 +2702,12 @@ public static class ForgeLinkWindowEffects {
   }
 }
 
+function rendererFallbackPath() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'dist', 'index.html')
+    : path.join(app.getAppPath(), 'desktop', 'renderer', 'dist', 'index.html');
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1160,
@@ -1839,10 +2747,31 @@ function createWindow() {
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file:') && !url.startsWith('http://localhost:')) event.preventDefault();
   });
-  if (typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined' && MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+  const developmentUrl = typeof MAIN_WINDOW_VITE_DEV_SERVER_URL !== 'undefined' ? MAIN_WINDOW_VITE_DEV_SERVER_URL : '';
+  const fallbackPath = rendererFallbackPath();
+  let fallbackStarted = false;
+  const loadFallback = async (reason) => {
+    if (fallbackStarted || mainWindow?.isDestroyed()) return;
+    fallbackStarted = true;
+    if (!fs.existsSync(fallbackPath)) {
+      console.error('[ForgeLink] Renderer fallback is missing:', fallbackPath, reason || '');
+      return;
+    }
+    console.warn('[ForgeLink] Loading the local renderer fallback:', reason || 'development URL unavailable');
+    await mainWindow.loadFile(fallbackPath);
+  };
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
+    if (!isMainFrame || fallbackStarted || !developmentUrl) return;
+    void loadFallback(`${errorDescription} (${errorCode}) at ${validatedUrl}`).catch((error) => {
+      console.error('[ForgeLink] Renderer fallback failed:', error);
+    });
+  });
+  if (developmentUrl) {
+    void mainWindow.loadURL(developmentUrl).catch((error) => loadFallback(error.message));
   } else {
-    mainWindow.loadFile(path.join(process.resourcesPath, 'dist', 'index.html'));
+    void loadFallback('no Vite development URL').catch((error) => {
+      console.error('[ForgeLink] Renderer fallback failed:', error);
+    });
   }
 }
 
@@ -1862,30 +2791,64 @@ if (!lock) app.quit();
 else {
   app.on('second-instance', () => { showMainWindow(); });
   app.whenReady().then(async () => {
-    app.setAppUserModelId('com.viditshah.forgelink');
+    if (process.platform === 'win32') app.setAppUserModelId(IS_DEV_STANDALONE ? 'com.viditshah.forgelink.development' : 'com.viditshah.forgelink');
     const config = await loadConfiguration();
     cachedHeadlessBackground = config?.headlessBackground === true;
     cachedAutomationMode = isHeadless ? 'headless' : normalizeAutomationMode(config?.automationMode);
+    isolatedBrowser = createIsolatedBrowserRuntime({ BrowserWindow, userData: app.getPath('userData'), listenPort: BROWSER_AGENT_PORT });
     registerIpc();
     createWindow();
+    await isolatedBrowser.start().catch((error) => { browserEngineError = publicError(error); console.error('[ForgeLink] Isolated browser engine:', browserEngineError); });
     applyLaunchAtLogin(config?.launchAtLogin === true);
     await clearStaleLocalSecurityMaintenanceOnStartup();
     startRuntimeHealthMonitor();
-    if (config?.connections?.some((connection) => connection.enabled)) {
+    if (IS_DEV_STANDALONE || config?.connections?.some((connection) => connection.enabled) || (process.platform === 'darwin' && config?.allowedRoots?.length)) {
       startRuntime()
         .catch((error) => publishStatus('error', publicError(error)))
         .finally(() => { void reconcileRuntimeHealth({ force: true }); });
+    }
+    const universalConnectorConfig = await readJson(dataPath('universal-connector-config.json'), { autoStart: true });
+    let managedRelayConfigured = false;
+    try { await readManagedRelayOrigin(); managedRelayConfigured = true; } catch {}
+    if (managedRelaySupported && managedRelayConfigured && !IS_DEV_STANDALONE) {
+      startUniversalConnectorHealthMonitor();
+      if (universalConnectorConfig?.autoStart !== false) {
+        void startUniversalConnector().catch((error) => console.warn('[ForgeLink] Managed public connector auto-start failed:', publicError(error)));
+      }
     }
   });
 }
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (process.platform === 'darwin') {
+    universalRelayAgentProcess?.kill();
+    universalConnectorServerProcess?.kill();
+  }
+  isolatedBrowser?.closeAll();
+  void isolatedBrowser?.stop().catch(() => {});
+  if (process.platform === 'win32' && !IS_DEV_STANDALONE) {
+    try {
+      try { if (universalRelayAgentProcess) universalRelayAgentProcess.kill(); } catch {}
+      try { if (universalConnectorServerProcess) universalConnectorServerProcess.kill(); } catch {}
+      universalRelayAgentProcess = null;
+      universalConnectorServerProcess = null;
+      if (universalConnectorStartChild?.pid) {
+        spawnSync('taskkill.exe', ['/PID', String(universalConnectorStartChild.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+      }
+      const stopScript = universalConnectorResourcePath('stop-universal-ai-connector.ps1');
+      if (fs.existsSync(stopScript) && fs.existsSync(universalConnectorStatusPath())) {
+        const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', stopScript], { windowsHide: true, stdio: 'ignore', timeout: 8000 });
+      }
+    } catch {}
+  }
   stopRuntimeHealthMonitor();
+  stopUniversalConnectorHealthMonitor();
   clearLocalSecurityMaintenanceTimer();
   localSecurityMaintenance = { enabled: false, expiresAt: null };
   try { fs.rmSync(localSecurityMaintenanceMarkerPath(), { force: true }); } catch {}
-  if (canonicalRuntimeOwned && canonicalRuntimePid) {
+  if (process.platform === 'win32' && canonicalRuntimeOwned && canonicalRuntimePid) {
     try { spawnSync('taskkill.exe', ['/PID', String(canonicalRuntimePid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {}
   }
   canonicalRuntimeActive = false;

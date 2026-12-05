@@ -41,7 +41,13 @@ test('ChatGPT server and package icon stays small enough for MCP metadata', () =
 
   const serverSource = fs.readFileSync(path.join(root, 'server.mjs'), 'utf8');
   assert.match(serverSource, /const forgeLinkIconSrc = \(\) => FORGELINK_LOGO_DATA_URI;/, 'MCP icon metadata must embed the logo directly');
+  assert.match(serverSource, /FORGELINK_LOGO_BYTES\.length <= 128 \* 1024/, 'MCP discovery must not embed an oversized fallback logo');
   assert.doesNotMatch(serverSource, /FORGELINK_LOGO_VERSION/, 'MCP icon metadata must not depend on a tunnel URL or cache-buster');
+});
+
+test('branding synchronization always regenerates the compact MCP icon', () => {
+  const source = fs.readFileSync(path.join(root, 'scripts', 'sync-branding.mjs'), 'utf8');
+  assert.match(source, /prepareChatGptIcon/, 'branding sync must prepare the compact ChatGPT icon');
 });
 
 test('native artifact builder and portable ChatGPT plugin builder are permanent project scripts', () => {

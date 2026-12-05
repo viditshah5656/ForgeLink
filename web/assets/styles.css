@@ -358,4 +358,18 @@ button { color: inherit; }
   .root-row { align-items:flex-start; flex-wrap:wrap; }
 }
 
+.accounts-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin-bottom:28px; }
+.web-account-card { display:flex; flex-direction:column; gap:14px; }
+.web-account-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.web-account-brand { display:flex; align-items:center; gap:12px; min-width:0; }
+.web-account-brand strong, .web-account-brand small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.web-account-brand small { color:var(--muted); font-size:12px; margin-top:2px; }
+.web-account-logo { width:40px; height:40px; flex:0 0 40px; display:grid; place-items:center; border-radius:11px; border:1px solid var(--border); background:var(--surface-2); }
+.web-account-logo svg { width:22px; height:22px; }
+.web-account-meta { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.web-account-meta > div { padding:9px 11px; border-radius:9px; border:1px solid var(--border); background:var(--surface-2); min-width:0; }
+.web-account-meta span { display:block; font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
+.web-account-meta strong { display:block; margin-top:3px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (max-width:820px) { .accounts-grid, .web-account-meta { grid-template-columns:1fr; } }
+
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior:auto !important; animation:none !important; transition:none !important; } }

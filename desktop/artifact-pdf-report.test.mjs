@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import testFn from "node:test";
-import { generateArtifactReportPdf } from "./artifact-pdf-report.mjs";
+import { generateArtifactReportPdf, parseReportChartSpec } from "./artifact-pdf-report.mjs";
 
 testFn("server-side artifact report compositor produces a submission-grade multipage PDF", async () => {
   const artifact = {
@@ -65,4 +65,18 @@ testFn("server-side artifact report compositor produces a submission-grade multi
   assert.ok(result.pageCount >= 3, "cover + contents + body should produce at least three pages");
   assert.ok(result.tocEntries >= 3);
   assert.ok(result.bytes.length > 8_000);
+});
+
+testFn("PDF chart parsing rejects oversized input and bounds text and numeric values", () => {
+  assert.equal(parseReportChartSpec("x".repeat(24_001)), null);
+  const bounded = parseReportChartSpec(JSON.stringify({
+    type: "bar",
+    labels: ["<unsafe>".repeat(20), "safe"],
+    series: [{ name: "Series".repeat(20), values: [1, 2] }],
+  }));
+  assert.equal(bounded.labels[0].length, 52);
+  assert.equal(bounded.series[0].name.length, 48);
+  assert.equal(parseReportChartSpec(JSON.stringify({
+    type: "line", labels: ["a", "b"], series: [{ values: [1, 1e16] }],
+  })), null);
 });

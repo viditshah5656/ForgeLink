@@ -4,7 +4,7 @@
   "productName": "ForgeLink by Vidit Shah",
   "shortDescription": "Private local computer bridge for ChatGPT",
   "description": "ForgeLink is a private desktop bridge for controlled local computer access, engineering automation, and MCP Apps integration.",
-  "serverName": "local-coding-files",
+  "serverName": "ForgeLink",
   "version": "4.1.3",
   "logoSource": "logo.png",
   "logoSvg": "assets/app-icon.svg",

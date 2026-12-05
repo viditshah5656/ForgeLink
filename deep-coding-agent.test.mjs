@@ -19,18 +19,17 @@ test('substantial implementation requests require explicit review before executi
 test('universal interaction contract applies to every ForgeLink task category', () => {
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /FORGELINK UNIVERSAL INTERACTION CONTRACT/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /EVERY ForgeLink-assisted task, not only coding or engineering/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /BEFORE EVERY ForgeLink tool call or logical parallel batch/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /IMMEDIATELY AFTER EVERY ForgeLink tool result or logical batch/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /NEVER issue back-to-back ForgeLink tool calls/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /ONE FORGELINK CALL PER VISIBLE BRIDGE/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /authorization is consumed/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /STOP the execution turn instead of calling another ForgeLink tool/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /High, long, adaptive, or extended reasoning modes/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /use forgelink_read_batch so ChatGPT makes one MCP call/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /ONE COMPLETE CONVERSATIONAL UPDATE, THEN ONE COMPOSITE CALL/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Finish the visible update in complete sentences first/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /normal user-visible phase uses exactly one outer ForgeLink call/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Never repeat substantially the same progress explanation/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Use forgelink_phase_batch for related multi-step work, forgelink_read_batch for independent reads, and job_follow for background jobs/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /hard suspension points/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Host-generated connector labels, progress chips, or app-response rows are transport\/UI telemetry/i);
 });
 
 test('communication contract remains separate from private reasoning', () => {
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Never let a new tool call cut off the conversational line/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Do not expose private chain-of-thought/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /concise engineering reasoning, decisions, evidence, and next actions/i);
 });
@@ -43,8 +42,9 @@ test('read-only ForgeLink work stays chat-first unless an artifact is explicitly
 
 test('professional visible progress and canonical artifact lifecycle are mandatory', () => {
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /PROFESSIONAL VISIBLE PROGRESS FORMAT/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Pre-tool: at least one concise sentence/i);
-  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Post-tool: at least one concise sentence/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Phase start: one concise sentence/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Milestone: one concise synthesis/i);
+  assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /roughly once a minute/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /canonical primary artifact/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /primaryArtifactId/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /SAME canonical artifact/i);
@@ -96,4 +96,3 @@ test('4-stage invariant lifecycle and plan dumping prohibition are enforced', ()
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Stage 3: VERIFICATION \+ DYNAMIC IMPLEMENTATION WALKTHROUGH ARTIFACT/i);
   assert.match(DEEP_CODING_AGENT_INSTRUCTIONS, /Stage 4: MANDATORY COMMIT \+ INTERACTIVE CODE DIFF REVIEW CARD/i);
 });
-

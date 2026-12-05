@@ -1,9 +1,19 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { jsPDF } from "jspdf";
+import { marked } from "marked";
+import { parseChartSpec as parseBoundedChartSpec, renderChartMarkup } from "./artifact-chart.mjs";
+import { visibleArtifactMetadata } from "./artifact-metadata.mjs";
 
 const root = document.getElementById("root");
 let currentArtifact = null;
 let currentArtifactIdentity = "";
+let latestArtifactItem = null;
+let latestArtifactPayload = null;
+let latestArtifactMetadata = {};
+let selectedArtifactRevision = null;
+let selectedArtifactDocument = null;
+let revisionActionActive = false;
+let revisionActionError = "";
 let artifactExpanded = false;
 let displayMode = "inline";
 let expandedBeforeFullscreen = false;
@@ -16,6 +26,7 @@ let linkedWorkflowArtifactIdentity = "";
 let workflowLookupActive = false;
 let workflowActionActive = false;
 let workflowActionError = "";
+let artifactHydrationId = "";
 let currentAccessRequest = null;
 let accessActionActive = false;
 let accessActionError = "";
@@ -28,6 +39,18 @@ let permissionChallenge = "";
 let permissionActionActive = false;
 let permissionActionError = "";
 let permissionRiskConfirmed = false;
+const artifactImageCache = new Map();
+const MAX_ARTIFACT_IMAGES_PER_DOCUMENT = 12;
+const MAX_ARTIFACT_IMAGE_CACHE_ENTRIES = 8;
+
+function parseChartSpec(source) {
+  return parseBoundedChartSpec(source);
+}
+
+function renderArtifactChart(specOrSource) {
+  const spec = typeof specOrSource === "string" ? parseChartSpec(specOrSource) : specOrSource;
+  return renderChartMarkup(spec);
+}
 
 const esc = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -86,6 +109,32 @@ function safeImageSource(value) {
   return "";
 }
 
+function safeImageDataUrl(value) {
+  const source = clean(value);
+  if (!/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i.test(source)) return "";
+  if (source.length > Math.ceil(5 * 1024 * 1024 * 4 / 3) + 128) return "";
+  return source;
+}
+
+function safeVideoDataUrl(value) {
+  const source = clean(value);
+  if (!/^data:video\/(?:mp4|webm);base64,[A-Za-z0-9+/]+={0,2}$/i.test(source)) return "";
+  if (source.length > Math.ceil(20 * 1024 * 1024 * 4 / 3) + 256) return "";
+  return source;
+}
+
+function inferArtifactImageRole(hint = {}) {
+  const declared = clean(hint.role).toLowerCase();
+  if (["logo", "screenshot", "diagram", "photo", "generic"].includes(declared)) return declared;
+  if (clean(hint.placement).toLowerCase() === "hero") return "logo";
+  const searchable = [hint.alt, hint.title, hint.source, hint.url, hint.sourceName].filter(Boolean).join(" ").toLowerCase();
+  if (/\b(logo|logomark|brandmark|wordmark|app[-_ ]?icon|favicon)\b/.test(searchable)) return "logo";
+  if (/\b(screenshot|screen[-_ ]?shot|dashboard|app[-_ ]?screen|window|ui[-_ ]?preview)\b/.test(searchable)) return "screenshot";
+  if (/\b(diagram|architecture|flowchart|schema|topology|wireframe)\b/.test(searchable)) return "diagram";
+  if (/\b(photo|photograph|portrait|camera|gallery)\b/.test(searchable)) return "photo";
+  return "generic";
+}
+
 function visualNodes(block) {
   const content = block?.content;
   if (content && typeof content === "object" && Array.isArray(content.nodes)) {
@@ -103,13 +152,31 @@ function visualNodes(block) {
 
 function renderEngineeringVisual(block) {
   const language = clean(block?.language).toLowerCase();
+  if (language === "chart" || language === "graph") {
+    const raw = typeof block.text === "string" ? block.text :
+      typeof block.content === "string" ? block.content : JSON.stringify(block.content || {});
+    const spec = parseChartSpec(raw);
+    if (spec) return renderArtifactChart(spec);
+    return '<div class="content-block chart-fallback"><strong>Chart data could not be rendered.</strong><p>The original specification is preserved below.</p><pre class="code-block"><code>' +
+      esc(raw) + '</code></pre></div>';
+  }
+
   if (language === "image") {
     const content = block?.content && typeof block.content === "object" ? block.content : {};
-    const src = safeImageSource(content.src || block.text);
-    if (!src) return '<div class="content-block visual-unavailable">' + icon("alert") + '<span>Image asset is unavailable or uses an unsafe source.</span></div>';
+    const raw = clean(content.src || block.text);
     const alt = clean(content.alt || content.title || "Engineering visual");
     const caption = clean(content.caption || content.title);
-    return '<figure class="content-block artifact-image-card"><img src="' + esc(src) + '" alt="' + esc(alt) + '" loading="lazy">' +
+    const asset = raw.match(/^asset:([A-Za-z0-9._:-]+)$/i);
+    const webUrl = safeDocumentUrl(raw, { image: true });
+    const dataUrl = safeImageDataUrl(raw);
+    const role = inferArtifactImageRole({ role: content.role, alt, title: caption, source: raw, placement: content.placement });
+    const figureClass = 'content-block artifact-image-card natural-image natural-image-role-' + role;
+    let image = "";
+    if (asset) image = '<img data-artifact-asset-id="' + esc(asset[1]) + '" data-artifact-caption="' + esc(caption) + '" alt="' + esc(alt) + '" loading="lazy">';
+    else if (webUrl && /^https:\/\//i.test(webUrl)) image = '<img data-artifact-web-image-url="' + esc(webUrl) + '" data-artifact-caption="' + esc(caption) + '" alt="' + esc(alt) + '" loading="lazy">';
+    else if (dataUrl) image = '<img src="' + esc(dataUrl) + '" alt="' + esc(alt) + '" loading="lazy">';
+    if (!image) return '<div class="content-block visual-unavailable">' + icon("alert") + '<span>Image unavailable. Use an HTTPS image URL or an approved artifact asset.</span></div>';
+    return '<figure class="' + figureClass + (asset ? ' natural-private-image' : webUrl ? ' natural-web-image' : '') + '">' + image +
       (caption ? '<figcaption>' + esc(caption) + '</figcaption>' : "") + '</figure>';
   }
 
@@ -140,11 +207,22 @@ function renderBlock(block) {
 
   if (block.type === "code") {
     const language = clean(block.language).toLowerCase();
-    if (["mermaid", "flowchart", "diagram", "architecture", "image"].includes(language)) {
+    if (["mermaid", "flowchart", "diagram", "architecture", "image", "chart", "graph"].includes(language)) {
       const visual = renderEngineeringVisual(block);
       if (visual) return visual;
     }
     return '<div class="content-block code-shell"><div class="code-header"><div class="code-language">' + icon("terminal") + "<span>" + esc(humanize(block.language || "code")) + '</span></div></div><pre class="code-block"><code>' + esc(block.text || block.content || "") + "</code></pre></div>";
+  }
+
+  if (block.type === "video") {
+    const content = block?.content && typeof block.content === "object" ? block.content : {};
+    const source = clean(content.src || block.text);
+    const asset = source.match(/^asset:([A-Za-z0-9._:-]+)$/i);
+    const title = clean(content.title || content.caption || "Video");
+    const alt = clean(content.alt || title || "Artifact video");
+    if (!asset) return '<div class="content-block visual-unavailable">' + icon("alert") + '<span>Video unavailable. Use an approved artifact video asset.</span></div>';
+    return '<figure class="content-block artifact-video-card"><video data-artifact-video-id="' + esc(asset[1]) + '" data-artifact-video-caption="' + esc(title) + '" controls playsinline preload="metadata" aria-label="' + esc(alt) + '"></video>' +
+      (title ? '<figcaption>' + esc(title) + '</figcaption>' : "") + '</figure>';
   }
 
   if (block.type === "table") {
@@ -158,11 +236,11 @@ function renderBlock(block) {
   return "";
 }
 
-function renderMetadata(metadata, item) {
-  const entries = Object.entries(metadata || {}).filter(([key, value]) => clean(value) && !['phase', 'status', 'lifecyclePhase', 'implementationState'].includes(key)).slice(0, 10);
+function renderMetadata(metadata) {
+  const entries = visibleArtifactMetadata(metadata, 4);
   if (!entries.length) return "";
-  return '<div class="metadata-grid">' +
-    entries.map(([key, value]) => '<div class="metadata-chip"><span class="metadata-key">' + esc(humanize(key)) + '</span><span class="metadata-value">' + esc(value) + "</span></div>").join("") +
+  return '<div class="metadata-grid" role="group" aria-label="Document details">' +
+    entries.map(({ label, value }) => '<div class="metadata-chip"><span class="metadata-key">' + esc(label) + '</span><span class="metadata-value">' + esc(value) + "</span></div>").join("") +
     "</div>";
 }
 
@@ -226,6 +304,29 @@ function renderWalkthrough(text) {
   if (!clean(text)) return "";
   return '<section class="artifact-section"><div class="section-heading"><div><div class="section-kicker">IMPLEMENTATION STORY</div><h2>Walkthrough</h2></div></div><div class="walkthrough-card"><div class="walkthrough-icon">' +
     icon("arrow") + "</div><p>" + esc(text) + "</p></div></section>";
+}
+
+function renderRevisionHistory(item, selectedRevision, busy, error) {
+  const revisions = Array.isArray(item?.revisionHistory)
+    ? item.revisionHistory.slice().sort((left, right) => left.revision - right.revision)
+    : [];
+  if (revisions.length < 2) return "";
+  const currentRevision = Number(item?.revisions || revisions[revisions.length - 1]?.revision || 1);
+  const viewingOld = Number.isInteger(selectedRevision) && selectedRevision !== currentRevision;
+  const buttons = revisions.slice().reverse().map((entry) => {
+    const isLatest = entry.revision === currentRevision;
+    const available = isLatest || entry.hasSnapshot === true;
+    const selected = selectedRevision === entry.revision || (!viewingOld && isLatest);
+    const date = entry.updatedAt ? formatDate(entry.updatedAt) : "Date unavailable";
+    return '<button class="artifact-revision-button' + (selected ? ' is-active' : '') + '" type="button" data-artifact-revision="' + Number(entry.revision) + '"' +
+      (!available || busy ? ' disabled' : '') + '><strong>v' + Number(entry.revision) + '</strong><span>' + esc(date) + '</span>' +
+      (isLatest ? '<i>Latest</i>' : '') + (!available ? '<small>Snapshot unavailable</small>' : '') + '</button>';
+  }).join("");
+  return '<section class="artifact-revision-history" aria-label="Artifact version history"><div class="artifact-revision-heading"><div><div class="section-kicker">DOCUMENT HISTORY</div><h2>Version history</h2><p>Open an earlier saved version without overwriting the current artifact.</p></div>' +
+    (viewingOld ? '<button class="artifact-revision-return" id="artifact-return-latest" type="button"' + (busy ? ' disabled' : '') + '>Return to latest</button>' : '') +
+    '</div>' + (viewingOld ? '<div class="artifact-revision-selected">' + icon("info") + '<span>Viewing previous version <strong>v' + Number(selectedRevision) + '</strong>. The latest version remains saved.</span></div>' : '') +
+    '<div class="artifact-revision-list">' + buttons + '</div>' +
+    (error ? '<p class="artifact-revision-error" role="status">' + esc(error) + '</p>' : '') + '</section>';
 }
 
 function renderLimitations(items) {
@@ -395,28 +496,53 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-function browserDownloadPdf(bytes, filename) {
-  if (typeof Blob !== "function" || typeof URL?.createObjectURL !== "function") {
-    throw new Error("This host does not support MCP file downloads or browser Blob downloads.");
+async function savePdfThroughForgeLink(filename, bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 12) {
+    throw new Error("The PDF fallback did not produce a valid byte buffer.");
+  }
+  const blob = bytesToBase64(bytes);
+  const capabilities = app.getHostCapabilities?.() || {};
+  let serverError = null;
+
+  if (appConnected && capabilities.serverTools) {
+    try {
+      const result = await app.callServerTool({
+        name: "presentation_artifact_pdf_save",
+        arguments: { filename, blob },
+      });
+      if (result?.isError === true) throw new Error("ForgeLink rejected the validated PDF save request.");
+      const download = toolResultPayload(result)?.download;
+      if (!download?.filename || Number(download.byteLength) !== bytes.byteLength ||
+          !/^[a-f0-9]{64}$/i.test(clean(download.sha256))) {
+        throw new Error("ForgeLink did not return verified Downloads metadata for the saved PDF.");
+      }
+      return { ...download, method: "forgelink" };
+    } catch (error) {
+      serverError = error;
+      console.warn("ForgeLink verified Downloads save failed; trying the host file-download fallback", error);
+    }
   }
 
-  const blob = new Blob([bytes], { type: "application/pdf" });
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = objectUrl;
-  link.download = filename;
-  link.rel = "noopener";
-  link.style.display = "none";
-  document.body.appendChild(link);
-
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
+  if (capabilities.downloadFile) {
+    const result = await app.downloadFile({
+      contents: [{
+        type: "resource",
+        resource: {
+          uri: "file:///" + filename,
+          mimeType: "application/pdf",
+          blob,
+        },
+      }],
+    });
+    if (result?.isError === true) throw new Error("The host rejected the PDF fallback download.");
+    return { filename, byteLength: bytes.byteLength, method: "host" };
   }
 
-  return { status: "downloaded", method: "browser", filename };
+  throw serverError || new Error("This host does not support a verified ForgeLink PDF save.");
+}
+
+async function createPdfFallback(artifact) {
+  return await exportArtifactPdf(artifact.item, artifact.documentValue);
 }
 
 async function exportArtifactPdf(item, documentValue) {
@@ -455,6 +581,263 @@ async function exportArtifactPdf(item, documentValue) {
       y += 6;
     };
 
+    const drawTable = (columns, rows) => {
+      const headings = (columns || []).slice(0, 6).map((value) => pdfSafe(value));
+      if (!headings.length) return;
+      const width = usableWidth / headings.length;
+      const drawRow = (values, isHeader = false) => {
+        const normalized = headings.map((_, index) => pdfSafe(values?.[index] ?? ""));
+        const wrapped = normalized.map((value) => doc.splitTextToSize(value, Math.max(12, width - 5)).slice(0, 3));
+        const rowHeight = Math.max(7, ...wrapped.map((lines) => lines.length * 3.5 + 3));
+        ensure(rowHeight + 1);
+        for (let index = 0; index < headings.length; index += 1) {
+          const x = margin + index * width;
+          if (isHeader) {
+            doc.setFillColor(239, 241, 247);
+            doc.rect(x, y, width, rowHeight, "F");
+          }
+          doc.setDrawColor(218, 222, 229);
+          doc.rect(x, y, width, rowHeight);
+          doc.setFont("helvetica", isHeader ? "bold" : "normal");
+          doc.setFontSize(isHeader ? 7.5 : 7.2);
+          doc.setTextColor(isHeader ? 42 : 65, isHeader ? 48 : 71, isHeader ? 63 : 82);
+          doc.text(wrapped[index].length ? wrapped[index] : [""], x + 2.3, y + 4.2);
+        }
+        y += rowHeight;
+      };
+      drawRow(headings, true);
+      for (const row of (rows || []).slice(0, 80)) drawRow(row, false);
+      y += 4;
+    };
+
+    const drawArchitectureFigure = (source) => {
+      const groups = [];
+      let current = null;
+      for (const rawLine of String(source || "").split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const label = line.match(/^\[([^\]]+)\]$/);
+        if (label) {
+          current = { title: label[1], items: [] };
+          groups.push(current);
+        } else if (current) {
+          current.items.push(line.replace(/^(?:->|→)\s*/, ""));
+        }
+      }
+      if (groups.length < 2) {
+        write("Architecture diagram", { size: 9, style: "bold", gap: 2 });
+        write(source, { size: 8, color: [62, 68, 78], gap: 5, indent: 2 });
+        return;
+      }
+      write("System architecture", { size: 11, style: "bold", gap: 5 });
+      for (let index = 0; index < groups.length; index += 1) {
+        const group = groups[index];
+        const lines = group.items.map((item) => doc.splitTextToSize(pdfSafe(item), usableWidth - 23));
+        const cardHeight = 12 + lines.reduce((sum, entries) => sum + Math.max(4.5, entries.length * 4), 0);
+        ensure(cardHeight + 8);
+        doc.setFillColor(247, 248, 251);
+        doc.setDrawColor(218, 222, 229);
+        doc.roundedRect(margin + 7, y, usableWidth - 14, cardHeight, 2, 2, "FD");
+        doc.setFillColor(235, 233, 255);
+        doc.roundedRect(margin + 7, y, usableWidth - 14, 9, 2, 2, "F");
+        doc.rect(margin + 7, y + 6, usableWidth - 14, 3, "F");
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.3);
+        doc.setTextColor(69, 59, 180);
+        doc.text(pdfSafe(group.title), margin + 11, y + 6.1);
+        let itemY = y + 14;
+        for (const entries of lines) {
+          doc.setFillColor(103, 92, 252);
+          doc.circle(margin + 13, itemY - 1.2, 0.7, "F");
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(8);
+          doc.setTextColor(48, 54, 64);
+          if (entries.length) doc.text(entries, margin + 17, itemY);
+          itemY += Math.max(4.5, entries.length * 4);
+        }
+        y += cardHeight + 4;
+        if (index < groups.length - 1) {
+          doc.setDrawColor(103, 92, 252);
+          doc.line(pageWidth / 2, y, pageWidth / 2, y + 4);
+          y += 6;
+        }
+      }
+      y += 2;
+    };
+
+    const addPdfChart = (source) => {
+      const spec = parseChartSpec(source);
+      if (!spec) {
+        write("Chart data could not be rendered; original specification follows.", { size: 8.8, style: "italic", color: [130, 70, 70], gap: 2 });
+        write(source, { size: 7.8, color: [62, 68, 78], gap: 5, indent: 2 });
+        return;
+      }
+      write(spec.title, { size: 11.5, style: "bold", color: [35, 39, 49], gap: 2 });
+      if (spec.description) write(spec.description, { size: 8.5, color: [92, 99, 111], gap: 3 });
+      const chartHeight = 72;
+      ensure(chartHeight + 7);
+      const chartX = margin + 2;
+      const chartY = y;
+      const chartW = usableWidth - 4;
+      doc.setFillColor(248, 249, 252);
+      doc.setDrawColor(218, 222, 229);
+      doc.roundedRect(chartX, chartY, chartW, chartHeight, 2, 2, "FD");
+      const plotX = chartX + 20;
+      const plotY = chartY + 7;
+      const plotW = chartW - 27;
+      const plotH = chartHeight - 24;
+      const range = Math.max(1e-9, spec.max - spec.min);
+      const yAt = (value) => plotY + plotH - ((value - spec.min) / range) * plotH;
+      const xAt = (index) => plotX + plotW * (index + 0.5) / spec.labels.length;
+      const zeroY = yAt(0);
+      const seriesColors = [[103, 92, 252], [55, 137, 216], [17, 135, 93], [217, 145, 36]];
+      const fmt = (value) => Math.abs(value) >= 1e6
+        ? (value / 1e6).toFixed(1).replace(/\.0$/, "") + "M"
+        : Math.abs(value) >= 1e3
+          ? (value / 1e3).toFixed(1).replace(/\.0$/, "") + "K"
+          : (Number.isInteger(value) ? String(value) : value.toFixed(1));
+      for (let tick = 0; tick <= 4; tick += 1) {
+        const value = spec.max - range * tick / 4;
+        const lineY = plotY + plotH * tick / 4;
+        doc.setDrawColor(225, 228, 235);
+        doc.line(plotX, lineY, plotX + plotW, lineY);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(6.2);
+        doc.setTextColor(105, 112, 124);
+        doc.text(fmt(value), plotX - 3, lineY + 1.8, { align: "right" });
+      }
+      if (spec.type === "bar") {
+        const groupWidth = plotW / spec.labels.length * 0.72;
+        const barWidth = groupWidth / spec.series.length;
+        spec.series.forEach((series, seriesIndex) => {
+          series.values.forEach((value, valueIndex) => {
+            const x = xAt(valueIndex) - groupWidth / 2 + seriesIndex * barWidth + 0.4;
+            const valueY = yAt(value);
+            doc.setFillColor(...seriesColors[seriesIndex]);
+            doc.rect(x, Math.min(valueY, zeroY), Math.max(0.7, barWidth - 0.8), Math.max(0.7, Math.abs(zeroY - valueY)), "F");
+          });
+        });
+      } else {
+        spec.series.forEach((series, seriesIndex) => {
+          doc.setDrawColor(...seriesColors[seriesIndex]);
+          doc.setLineWidth(0.7);
+          for (let valueIndex = 1; valueIndex < series.values.length; valueIndex += 1) {
+            doc.line(xAt(valueIndex - 1), yAt(series.values[valueIndex - 1]), xAt(valueIndex), yAt(series.values[valueIndex]));
+          }
+          series.values.forEach((value, valueIndex) => {
+            doc.setFillColor(...seriesColors[seriesIndex]);
+            doc.circle(xAt(valueIndex), yAt(value), 1.1, "F");
+          });
+        });
+      }
+      spec.labels.forEach((label, index) => {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(6.1);
+        doc.setTextColor(92, 99, 111);
+        const shortLabel = pdfSafe(label).slice(0, 12);
+        doc.text(shortLabel, xAt(index), plotY + plotH + 9, { align: "center" });
+      });
+      y += chartHeight + 3;
+      write(spec.series.map((series) => series.name).join("   •   "), { size: 7.5, color: [82, 88, 101], gap: 3 });
+    };
+
+    const addPdfImage = async (token) => {
+      const rawSource = clean(token?.href || token?.src || token?.url || token?.content?.src || token?.text || token?.content || "");
+      const alt = clean(token?.text || token?.alt || "Artifact image");
+      const caption = clean(token?.title || token?.caption || alt);
+      let image = null;
+      try {
+        const asset = rawSource.match(/^asset:([A-Za-z0-9._:-]+)$/i);
+        if (asset) image = await fetchArtifactAsset(item?.id, asset[1]);
+        else {
+          const embedded = safeImageDataUrl(rawSource);
+          if (embedded) image = { dataUrl: embedded, role: inferArtifactImageRole({ alt, title: caption }) };
+          else if (/^https:\/\//i.test(rawSource)) image = await fetchArtifactWebImage(rawSource, { alt, title: caption });
+        }
+        const dataUrl = safeImageDataUrl(image?.dataUrl);
+        if (!dataUrl) throw new Error("Image source is not available through the approved artifact image tools.");
+        const properties = doc.getImageProperties(dataUrl);
+        const role = inferArtifactImageRole({ ...(image?.asset || {}), role: image?.role, alt, title: caption, source: rawSource });
+        const aspect = properties.width / Math.max(1, properties.height);
+        const maxWidth = role === "screenshot" ? usableWidth - 2 : usableWidth - 14;
+        const maxHeight = role === "screenshot" ? 100 : 86;
+        let imageWidth = maxWidth;
+        let imageHeight = imageWidth / aspect;
+        if (imageHeight > maxHeight) {
+          imageHeight = maxHeight;
+          imageWidth = imageHeight * aspect;
+        }
+        ensure(imageHeight + 17);
+        const imageX = margin + (usableWidth - imageWidth) / 2;
+        doc.setFillColor(248, 249, 252);
+        doc.setDrawColor(218, 222, 229);
+        doc.roundedRect(imageX - 2, y - 2, imageWidth + 4, imageHeight + 4, 2, 2, "FD");
+        doc.addImage(dataUrl, properties.fileType || undefined, imageX, y, imageWidth, imageHeight);
+        y += imageHeight + 4;
+        if (caption) write("Figure: " + caption, { size: 8, style: "italic", color: [92, 99, 111], gap: 5 });
+      } catch (error) {
+        console.warn("ForgeLink PDF fallback could not embed an artifact image", error);
+        write("Image unavailable: " + alt, { size: 8.5, style: "italic", color: [125, 91, 91], gap: 4 });
+      }
+    };
+
+    const markdownText = (value) => {
+      if (typeof value === "string") return value;
+      if (Array.isArray(value)) return value.map(markdownText).join("");
+      if (!value || typeof value !== "object") return "";
+      if (value.type === "space") return " ";
+      if (value.type === "br") return "\n";
+      if (value.type === "image") return clean(value.text);
+      if (Array.isArray(value.tokens)) return markdownText(value.tokens);
+      if (Array.isArray(value.items)) return value.items.map((item) => markdownText(item.tokens || item)).join("\n");
+      return clean(value.text);
+    };
+
+    const renderMarkdownTokens = async (tokens) => {
+      for (const token of tokens || []) {
+        if (!token || token.type === "space") continue;
+        if (token.type === "heading") {
+          const depth = Number(token.depth) || 2;
+          write(markdownText(token.tokens), { size: depth === 1 ? 17 : depth === 2 ? 13.5 : 11, style: "bold", color: [32, 37, 48], gap: 5 });
+        } else if (token.type === "paragraph") {
+          const inline = token.tokens || [];
+          if (inline.length && inline.every((part) => part.type === "image" || part.type === "space")) {
+            for (const part of inline) if (part.type === "image") await addPdfImage(part);
+          } else {
+            write(markdownText(inline) || token.text, { size: 9.6, color: [54, 60, 72], gap: 4.5 });
+            for (const part of inline) if (part.type === "image") await addPdfImage(part);
+          }
+        } else if (token.type === "list") {
+          let index = Number(token.start) || 1;
+          for (const item of token.items || []) {
+            write((token.ordered ? (index++ + ". ") : "• ") + markdownText(item.tokens || item), { size: 9.2, color: [54, 60, 72], gap: 2, indent: 3 });
+          }
+          y += 2;
+        } else if (token.type === "blockquote") {
+          write(markdownText(token.tokens) || token.text, { size: 9.4, style: "italic", color: [92, 99, 111], gap: 5, indent: 5 });
+        } else if (token.type === "code") {
+          const language = clean(token.lang).split(/\s+/)[0].toLowerCase();
+          if (language === "chart" || language === "graph") await addPdfChart(token.text);
+          else if (["architecture", "flowchart", "diagram"].includes(language)) drawArchitectureFigure(token.text);
+          else if (language === "image") await addPdfImage({ href: token.text, title: token.text });
+          else {
+            write(humanize(language || "code"), { size: 8, style: "bold", color: [92, 99, 111], gap: 2 });
+            doc.setFont("courier", "normal");
+            write(token.text, { size: 7.7, color: [42, 47, 55], gap: 5, indent: 2 });
+            doc.setFont("helvetica", "normal");
+          }
+        } else if (token.type === "image") {
+          await addPdfImage(token);
+        } else if (token.type === "table") {
+          drawTable((token.header || []).map((cell) => markdownText(cell.tokens)), (token.rows || []).map((row) => row.map((cell) => markdownText(cell.tokens))));
+        } else if (token.type === "hr") {
+          rule();
+        } else if (token.type === "html") {
+          write(token.text?.replace(/<[^>]*>/g, " ") || "", { size: 9, color: [92, 99, 111], gap: 4 });
+        }
+      }
+    };
+
     doc.setFillColor(24, 27, 34);
     doc.rect(0, 0, pageWidth, 8, "F");
     y = 18;
@@ -474,32 +857,60 @@ async function exportArtifactPdf(item, documentValue) {
       write(documentValue.summary, { size: 10, color: [62, 68, 78], gap: 7 });
     }
 
-    for (let sectionIndex = 0; sectionIndex < (documentValue.sections || []).length; sectionIndex++) {
-      const section = documentValue.sections[sectionIndex];
-      ensure(16);
-      write(String(sectionIndex + 1).padStart(2, "0") + "  " + section.title, { size: 13, style: "bold", color: [18, 21, 27], gap: 4 });
-      for (const block of section.blocks || []) {
-        if (block.type === "paragraph") write(block.text, { size: 10, color: [62, 68, 78], gap: 4 });
-        else if (block.type === "heading") write(block.text || block.title, { size: 11, style: "bold", gap: 3 });
-        else if (block.type === "bullets") for (const value of block.items || []) write("- " + value, { size: 9.5, color: [62, 68, 78], gap: 2, indent: 2 });
-        else if (block.type === "callout") {
-          if (block.title) write(block.title, { size: 9.5, style: "bold", color: [55, 105, 214], gap: 2 });
-          write(block.text, { size: 9.5, color: [62, 68, 78], gap: 4, indent: 2 });
-        } else if (block.type === "quote") write('"' + block.text + '"', { size: 9.5, style: "italic", color: [92, 99, 111], gap: 4, indent: 3 });
-        else if (block.type === "code") {
-          write(humanize(block.language || "code"), { size: 8.5, style: "bold", color: [92, 99, 111], gap: 2 });
-          doc.setFont("courier", "normal");
-          write(block.text || block.content || "", { size: 8, color: [42, 47, 55], gap: 5, indent: 2 });
-          doc.setFont("helvetica", "normal");
-        } else if (block.type === "table") {
-          const columns = block.columns || [];
-          if (columns.length) write(columns.join(" | "), { size: 8.5, style: "bold", gap: 2 });
-          for (const row of block.rows || []) write((row || []).join(" | "), { size: 8.2, color: [62, 68, 78], gap: 1.5 });
-          y += 2;
-        } else if (block.type === "evidence") write(block.text || block.content || "", { size: 9, color: [17, 135, 93], gap: 3 });
-        else if (block.type === "divider") rule();
+    const markdownContent = clean(documentValue.content || documentValue.markdown);
+    const markdownTokens = markdownContent ? marked.lexer(markdownContent, { gfm: true }) : [];
+    if (markdownTokens[0]?.type === "heading" && clean(markdownText(markdownTokens[0].tokens)) === clean(documentValue.title)) markdownTokens.shift();
+    const tocEntries = markdownContent
+      ? markdownTokens.filter((token) => token.type === "heading").map((token) => markdownText(token.tokens)).filter(Boolean)
+      : (documentValue.sections || []).map((section) => clean(section.title)).filter(Boolean);
+
+    write("DOCUMENT CONTROL", { size: 9, style: "bold", color: [103, 92, 252], gap: 3 });
+    const metadataRows = [
+      ["Document", humanize(documentValue.type || "artifact")],
+      ["Title", documentValue.title || "ForgeLink Artifact"],
+      ...(documentValue.metadata ? Object.entries(documentValue.metadata)
+        .filter(([key, value]) => clean(value) && !/schema|revision|version|artifact.?id|engine/i.test(key))
+        .slice(0, 6) : []),
+    ];
+    drawTable(["Field", "Value"], metadataRows);
+
+    if (tocEntries.length) {
+      write("Table of Contents", { size: 12, style: "bold", color: [32, 37, 48], gap: 3 });
+      tocEntries.slice(0, 40).forEach((entry, index) => write((index + 1) + ". " + entry, { size: 8.5, color: [92, 99, 111], gap: 1 }));
+      rule();
+    }
+
+    if (markdownContent) {
+      await renderMarkdownTokens(markdownTokens);
+    } else {
+      for (let sectionIndex = 0; sectionIndex < (documentValue.sections || []).length; sectionIndex++) {
+        const section = documentValue.sections[sectionIndex];
+        ensure(16);
+        write(String(sectionIndex + 1).padStart(2, "0") + "  " + section.title, { size: 13, style: "bold", color: [18, 21, 27], gap: 4 });
+        for (const block of section.blocks || []) {
+          if (block.type === "paragraph") write(block.text, { size: 10, color: [62, 68, 78], gap: 4 });
+          else if (block.type === "heading") write(block.text || block.title, { size: 11, style: "bold", gap: 3 });
+          else if (block.type === "bullets") for (const value of block.items || []) write("- " + value, { size: 9.5, color: [62, 68, 78], gap: 2, indent: 2 });
+          else if (block.type === "callout") {
+            if (block.title) write(block.title, { size: 9.5, style: "bold", color: [55, 105, 214], gap: 2 });
+            write(block.text, { size: 9.5, color: [62, 68, 78], gap: 4, indent: 2 });
+          } else if (block.type === "quote") write('"' + block.text + '"', { size: 9.5, style: "italic", color: [92, 99, 111], gap: 4, indent: 3 });
+          else if (block.type === "code") {
+            const language = clean(block.language).toLowerCase();
+            if (language === "chart" || language === "graph") await addPdfChart(block.text || block.content || "");
+            else if (language === "image") await addPdfImage({ href: block.text || block.content, text: block.alt || block.title || "Artifact image", title: block.caption || block.title });
+            else if (["architecture", "flowchart", "diagram"].includes(language)) drawArchitectureFigure(block.text || block.content || "");
+            else {
+              write(humanize(language || "code"), { size: 8.5, style: "bold", color: [92, 99, 111], gap: 2 });
+              write(block.text || block.content || "", { size: 8, color: [42, 47, 55], gap: 5, indent: 2 });
+            }
+          } else if (block.type === "image") await addPdfImage(block);
+          else if (block.type === "table") drawTable(block.columns || [], block.rows || []);
+          else if (block.type === "evidence") write(block.text || block.content || "", { size: 9, color: [17, 135, 93], gap: 3 });
+          else if (block.type === "divider") rule();
+        }
+        y += 2;
       }
-      y += 2;
     }
 
     const hasPdfSection = (name) => (documentValue.sections || []).some((s) => clean(s.title).toLowerCase() === name.toLowerCase());
@@ -541,33 +952,13 @@ async function exportArtifactPdf(item, documentValue) {
       doc.setFont("helvetica", "normal");
       doc.setFontSize(7.5);
       doc.setTextColor(128, 134, 145);
-      doc.text("ForgeLink Artifact Engine · Schema v" + (documentValue.schemaVersion || 1) + " · Revision " + (item?.revisions || 1), margin, pageHeight - 8);
       doc.text(page + " / " + pageCount, pageWidth - margin, pageHeight - 8, { align: "right" });
     }
 
+    write("END OF REPORT", { size: 8.5, style: "bold", color: [103, 92, 252], gap: 3 });
     const filename = pdfFilename(documentValue.title);
     const bytes = pdfBytes(doc);
-    const hostSupportsDownload = Boolean(app.getHostCapabilities?.()?.downloadFile);
-
-    if (hostSupportsDownload) {
-      const result = await app.downloadFile({
-        contents: [{
-          type: "resource",
-          resource: {
-            uri: "file:///" + filename,
-            mimeType: "application/pdf",
-            blob: bytesToBase64(bytes),
-          },
-        }],
-      });
-
-      if (result?.isError === true) {
-        return { status: "cancelled", method: "host", filename };
-      }
-      return { status: "downloaded", method: "host", filename };
-    }
-
-    return browserDownloadPdf(bytes, filename);
+    return { filename, bytes };
   } catch (error) {
     console.error("ForgeLink PDF export failed", error);
     throw error;
@@ -582,20 +973,203 @@ async function downloadCurrentArtifact(button) {
   flashButtonLabel(button, "Preparing…", 60_000);
 
   try {
-    const result = await exportArtifactPdf(artifact.item, artifact.documentValue);
-    if (result?.status === "cancelled") {
-      flashButtonLabel(button, "Cancelled", 1800);
-    } else if (result?.method === "browser") {
-      flashButtonLabel(button, "Download started", 1800);
-    } else {
-      flashButtonLabel(button, "Downloaded", 1800);
+    let serverError = null;
+    try {
+      const artifactId = clean(artifact.item?.id);
+      if (!artifactId) throw new Error("The stored artifact ID is unavailable.");
+      if (!appConnected || !app.getHostCapabilities?.()?.serverTools) throw new Error("This host cannot call the secure report generator.");
+      const result = await app.callServerTool({
+        name: "presentation_artifact_pdf_generate_save",
+        arguments: { artifactId },
+      });
+      if (result?.isError === true) throw new Error("ForgeLink could not generate and save the report PDF.");
+      const download = toolResultPayload(result)?.download;
+      if (!download?.filename || !/^[a-f0-9]{64}$/i.test(clean(download.sha256)) ||
+          !Number.isFinite(Number(download.byteLength)) || Number(download.byteLength) < 12) {
+        throw new Error("ForgeLink did not verify the saved report in Downloads.");
+      }
+      flashButtonLabel(button, "Saved to Downloads", 2400);
+      return;
+    } catch (error) {
+      serverError = error;
+      console.warn("Server-side report generation failed; using verified Downloads fallback", error);
     }
+
+    const generated = await createPdfFallback(artifact);
+    const saved = await savePdfThroughForgeLink(generated.filename, generated.bytes);
+    if (!saved?.filename || (saved.method !== "host" && !/^[a-f0-9]{64}$/i.test(clean(saved.sha256)))) {
+      throw new Error("The PDF fallback could not verify the saved file.");
+    }
+    flashButtonLabel(button, "Saved to Downloads", 2400);
   } catch (error) {
     console.error("ForgeLink artifact download failed", error);
     flashButtonLabel(button, "Download failed", 2400);
   } finally {
     button.disabled = false;
     button.removeAttribute("aria-busy");
+  }
+}
+
+function isNaturalDocument(documentValue) {
+  return clean(documentValue?.presentationMode) === "natural-document" ||
+    Boolean(clean(documentValue?.content || documentValue?.markdown));
+}
+
+function safeDocumentUrl(value, { image = false } = {}) {
+  const source = clean(value);
+  if (!source) return "";
+  if (image && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(source)) return source;
+  if (/^https:\/\//i.test(source)) return source;
+  if (!image && (/^http:\/\//i.test(source) || source.startsWith("#"))) return source;
+  return "";
+}
+
+function renderNaturalDocument(documentValue) {
+  let source = clean(documentValue?.content || documentValue?.markdown);
+  if (!source) return "";
+  const title = clean(documentValue?.title);
+  const firstHeading = source.match(/^#\s+(.+?)(?:\r?\n|$)/);
+  if (firstHeading && clean(firstHeading[1]) === title) source = source.slice(firstHeading[0].length);
+
+  const template = document.createElement("template");
+  template.innerHTML = marked.parse(source, { gfm: true, breaks: false, async: false });
+  const allowed = new Set(["H1","H2","H3","H4","P","UL","OL","LI","STRONG","EM","DEL","BLOCKQUOTE","PRE","CODE","HR","TABLE","THEAD","TBODY","TR","TH","TD","A","IMG","BR"]);
+  const originalElements = [...template.content.querySelectorAll("*")];
+  for (const element of originalElements) {
+    if (!element.isConnected && !template.content.contains(element)) continue;
+    if (element.tagName === "PRE") {
+      const code = element.querySelector("code");
+      const language = [...(code?.classList || [])].find((value) => value.startsWith("language-"))?.slice(9).toLowerCase() || "";
+      if (language === "chart" || language === "graph") {
+        const spec = parseChartSpec(code?.textContent || "");
+        if (spec) {
+          const mount = document.createElement("div");
+          mount.className = "artifact-chart-mount";
+          mount.innerHTML = renderArtifactChart(spec);
+          element.replaceWith(mount);
+          continue;
+        }
+        const hint = document.createElement("p");
+        hint.className = "chart-fallback-note";
+        hint.textContent = "This chart could not be rendered; the original specification is shown below.";
+        element.before(hint);
+      }
+    }
+    if (!allowed.has(element.tagName)) {
+      element.replaceWith(document.createTextNode(element.textContent || ""));
+      continue;
+    }
+    const attributes = [...element.attributes];
+    for (const attribute of attributes) element.removeAttribute(attribute.name);
+    if (/^H[1-4]$/.test(element.tagName)) {
+      const level = Math.max(2, Number(element.tagName.slice(1)));
+      element.className = "natural-heading natural-heading-" + level;
+    }
+    if (element.tagName === "PRE") element.className = "content-block code-block natural-code";
+    if (element.tagName === "A") {
+      const original = attributes.find((attribute) => attribute.name.toLowerCase() === "href")?.value;
+      const href = safeDocumentUrl(original);
+      if (href) {
+        element.setAttribute("href", href);
+        element.setAttribute("target", "_blank");
+        element.setAttribute("rel", "noreferrer noopener");
+      } else {
+        element.removeAttribute("href");
+        element.className = "natural-link-blocked";
+      }
+    }
+    if (element.tagName === "IMG") {
+      const original = attributes.find((attribute) => attribute.name.toLowerCase() === "src")?.value || "";
+      const alt = attributes.find((attribute) => attribute.name.toLowerCase() === "alt")?.value || "Artifact image";
+      const caption = attributes.find((attribute) => attribute.name.toLowerCase() === "title")?.value || "";
+      element.setAttribute("alt", alt);
+      if (caption) element.setAttribute("data-artifact-caption", caption);
+      const asset = original.match(/^asset:([A-Za-z0-9._:-]+)$/i);
+      if (asset) {
+        element.removeAttribute("src");
+        element.setAttribute("data-artifact-asset-id", asset[1]);
+      } else {
+        const src = safeDocumentUrl(original, { image: true });
+        if (src && /^https:\/\//i.test(src)) {
+          element.removeAttribute("src");
+          element.setAttribute("data-artifact-web-image-url", src);
+        } else if (src && safeImageDataUrl(src)) {
+          element.setAttribute("src", src);
+        } else {
+          element.removeAttribute("src");
+          element.className = "natural-image-unavailable";
+        }
+      }
+    }
+  }
+  return '<article class="natural-document">' + template.innerHTML + "</article>";
+}
+
+function naturalSectionCount(documentValue) {
+  if (!isNaturalDocument(documentValue)) return Array.isArray(documentValue?.sections) ? documentValue.sections.length : 0;
+  const headings = clean(documentValue?.content || documentValue?.markdown).match(/^##\s+.+$/gm);
+  return Math.max(1, headings?.length || 0);
+}
+
+async function hydrateArtifact(artifactId, payload, metadata = {}) {
+  if (!artifactId || artifactHydrationId === artifactId || !appConnected) return;
+  artifactHydrationId = artifactId;
+  try {
+    const result = await app.callServerTool({ name: "presentation_artifact_app_get", arguments: { artifactId } });
+    if (result?.isError) throw new Error("ForgeLink could not hydrate the artifact body.");
+    const hydrated = toolResultPayload(result)?.artifact;
+    if (!hydrated?.document) throw new Error("ForgeLink returned an incomplete artifact body.");
+    render({ ...payload, artifact: hydrated }, metadata);
+  } catch (error) {
+    root.innerHTML = '<div class="viewer-state viewer-state-error"><div class="viewer-state-icon">' + icon("alert") +
+      '</div><div class="section-kicker">FORGELINK ARTIFACT</div><h2>Artifact loading failed</h2><p>' + esc(clean(error?.message || error)) + '</p></div>';
+  } finally {
+    if (artifactHydrationId === artifactId) artifactHydrationId = "";
+  }
+}
+
+function renderRevisionState() {
+  if (!latestArtifactPayload) return;
+  if (selectedArtifactRevision && selectedArtifactDocument && latestArtifactItem) {
+    const historicalArtifact = { ...latestArtifactItem, selectedRevision: selectedArtifactRevision, document: selectedArtifactDocument };
+    const metadata = { ...latestArtifactMetadata, "forgelink/artifact": historicalArtifact };
+    render({ ...latestArtifactPayload, artifact: historicalArtifact }, metadata);
+  } else {
+    render(latestArtifactPayload, latestArtifactMetadata);
+  }
+}
+
+async function viewArtifactRevision(revision) {
+  if (revisionActionActive || !latestArtifactItem?.id || !latestArtifactPayload) return;
+  const target = Number(revision);
+  const latestRevision = Number(latestArtifactItem.revisions || 1);
+  if (!Number.isInteger(target) || target < 1 || target > latestRevision) return;
+  if (target === latestRevision) {
+    selectedArtifactRevision = null;
+    selectedArtifactDocument = null;
+    revisionActionError = "";
+    renderRevisionState();
+    return;
+  }
+  revisionActionActive = true;
+  revisionActionError = "";
+  try {
+    const result = await app.callServerTool({
+      name: "presentation_artifact_app_revision_get",
+      arguments: { artifactId: latestArtifactItem.id, revision: target },
+    });
+    if (result?.isError) throw new Error("ForgeLink could not load that historical version.");
+    const historical = toolResultPayload(result)?.artifact;
+    if (!historical?.document || historical.id !== latestArtifactItem.id || historical.revision !== target) {
+      throw new Error("ForgeLink returned an incomplete or mismatched historical version.");
+    }
+    selectedArtifactRevision = target;
+    selectedArtifactDocument = historical.document;
+  } catch (error) {
+    revisionActionError = clean(error?.message || error || "Could not load this version.");
+  } finally {
+    revisionActionActive = false;
+    renderRevisionState();
   }
 }
 
@@ -625,6 +1199,184 @@ function toolResultPayload(result) {
     try { return JSON.parse(part.text); } catch {}
   }
   return null;
+}
+
+function cacheArtifactImage(key, loader) {
+  if (artifactImageCache.has(key)) {
+    const cached = artifactImageCache.get(key);
+    artifactImageCache.delete(key);
+    artifactImageCache.set(key, cached);
+    return cached;
+  }
+  const pending = Promise.resolve().then(loader);
+  artifactImageCache.set(key, pending);
+  while (artifactImageCache.size > MAX_ARTIFACT_IMAGE_CACHE_ENTRIES) {
+    artifactImageCache.delete(artifactImageCache.keys().next().value);
+  }
+  pending.catch(() => {
+    if (artifactImageCache.get(key) === pending) artifactImageCache.delete(key);
+  });
+  return pending;
+}
+
+async function fetchArtifactWebImage(url, hint = {}) {
+  if (!/^https:\/\//i.test(clean(url))) throw new Error("Only HTTPS images can be loaded from a website.");
+  if (!appConnected || !app.getHostCapabilities?.()?.serverTools) throw new Error("The host cannot securely retrieve website images.");
+  const result = await app.callServerTool({
+    name: "presentation_artifact_web_image_get",
+    arguments: { url: clean(url) },
+  });
+  if (result?.isError) throw new Error("The website image could not be loaded securely.");
+  const payload = toolResultPayload(result);
+  const dataUrl = safeImageDataUrl(payload?.image?.dataUrl);
+  if (!dataUrl) throw new Error("The image proxy returned an unsupported image.");
+  return {
+    dataUrl,
+    role: inferArtifactImageRole({ alt: hint.alt, title: hint.title, source: url }),
+  };
+}
+
+async function fetchArtifactAsset(artifactId, assetId) {
+  if (!clean(artifactId) || !clean(assetId)) throw new Error("The artifact image asset reference is incomplete.");
+  if (!appConnected || !app.getHostCapabilities?.()?.serverTools) throw new Error("The host cannot retrieve approved artifact images.");
+  const result = await app.callServerTool({
+    name: "presentation_artifact_asset_get",
+    arguments: { artifactId: clean(artifactId), assetId: clean(assetId) },
+  });
+  if (result?.isError) throw new Error("The approved artifact image could not be loaded.");
+  const payload = toolResultPayload(result);
+  const dataUrl = safeImageDataUrl(payload?.asset?.dataUrl);
+  if (!dataUrl) throw new Error("The artifact asset returned an unsupported image.");
+  return { dataUrl, role: inferArtifactImageRole(payload.asset), asset: payload.asset };
+}
+
+async function fetchArtifactVideo(artifactId, assetId) {
+  if (!clean(artifactId) || !clean(assetId)) throw new Error("The artifact video asset reference is incomplete.");
+  if (!appConnected || !app.getHostCapabilities?.()?.serverTools) throw new Error("The host cannot retrieve approved artifact videos.");
+  const result = await app.callServerTool({
+    name: "presentation_artifact_asset_get",
+    arguments: { artifactId: clean(artifactId), assetId: clean(assetId) },
+  });
+  if (result?.isError) throw new Error("The approved artifact video could not be loaded.");
+  const payload = toolResultPayload(result);
+  if (payload?.asset?.type !== "video") throw new Error("The requested artifact asset is not a video.");
+  const dataUrl = safeVideoDataUrl(payload?.asset?.dataUrl);
+  if (!dataUrl) throw new Error("The artifact asset returned an unsupported video.");
+  return { dataUrl, asset: payload.asset };
+}
+
+function prepareArtifactImageFigure(image, privateAsset) {
+  const caption = clean(image.dataset.artifactCaption || image.title);
+  const role = inferArtifactImageRole({
+    alt: image.alt,
+    title: caption,
+    source: image.dataset.artifactWebImageUrl || image.dataset.artifactAssetId,
+  });
+  let figure = image.closest("figure");
+  if (!figure) {
+    figure = document.createElement("figure");
+    const parent = image.parentElement;
+    const isImageParagraph = parent?.tagName === "P" && [...parent.childNodes].every((node) =>
+      node === image || (node.nodeType === Node.TEXT_NODE && !clean(node.textContent)));
+    if (isImageParagraph) parent.replaceWith(figure);
+    else image.replaceWith(figure);
+    figure.appendChild(image);
+  }
+  figure.classList.add("natural-image", "natural-image-role-" + role);
+  figure.classList.add(privateAsset ? "natural-private-image" : "natural-web-image");
+  if (caption && !figure.querySelector("figcaption")) {
+    const figcaption = document.createElement("figcaption");
+    figcaption.textContent = caption;
+    figure.appendChild(figcaption);
+  }
+  image.loading = "lazy";
+  image.decoding = "async";
+  image.classList.add("artifact-image-loading");
+  image.setAttribute("aria-busy", "true");
+  return figure;
+}
+
+function replaceArtifactImageWithFallback(image, error) {
+  if (!image?.isConnected) return;
+  const placeholder = document.createElement("div");
+  placeholder.className = "artifact-image-unavailable";
+  placeholder.setAttribute("role", "img");
+  placeholder.setAttribute("aria-label", clean(image.alt || "Image unavailable"));
+  const heading = document.createElement("strong");
+  heading.textContent = "Image unavailable";
+  const detail = document.createElement("span");
+  detail.textContent = "The image could not be retrieved securely.";
+  placeholder.append(heading, detail);
+  image.replaceWith(placeholder);
+  if (error) console.warn("ForgeLink artifact image could not be loaded", clean(error?.message || error));
+}
+
+async function hydrateArtifactImages() {
+  const images = [...root.querySelectorAll("img[data-artifact-asset-id], img[data-artifact-web-image-url]")]
+    .slice(0, MAX_ARTIFACT_IMAGES_PER_DOCUMENT);
+  for (const image of images) {
+    if (!image.isConnected) continue;
+    const assetId = clean(image.dataset.artifactAssetId);
+    const url = clean(image.dataset.artifactWebImageUrl);
+    const privateAsset = Boolean(assetId);
+    const artifactId = clean(currentArtifact?.item?.id);
+    const key = privateAsset ? "asset:" + artifactId + ":" + assetId : "web:" + url;
+    prepareArtifactImageFigure(image, privateAsset);
+    try {
+      const loaded = await cacheArtifactImage(key, async () => privateAsset
+        ? await fetchArtifactAsset(artifactId, assetId)
+        : await fetchArtifactWebImage(url, { alt: image.alt, title: image.dataset.artifactCaption }));
+      if (!image.isConnected) continue;
+      const dataUrl = safeImageDataUrl(loaded?.dataUrl);
+      if (!dataUrl) throw new Error("The retrieved image failed validation.");
+      image.src = dataUrl;
+      image.classList.remove("artifact-image-loading");
+      image.removeAttribute("aria-busy");
+      image.removeAttribute("data-artifact-asset-id");
+      image.removeAttribute("data-artifact-web-image-url");
+      if (loaded?.role) {
+        const figure = image.closest("figure");
+        if (figure) {
+          for (const name of ["logo", "screenshot", "diagram", "photo", "generic"]) figure.classList.remove("natural-image-role-" + name);
+          figure.classList.add("natural-image-role-" + loaded.role);
+        }
+      }
+    } catch (error) {
+      replaceArtifactImageWithFallback(image, error);
+    }
+  }
+}
+
+function replaceArtifactVideoWithFallback(video, error) {
+  if (!video?.isConnected) return;
+  const placeholder = document.createElement("div");
+  placeholder.className = "artifact-video-unavailable";
+  placeholder.setAttribute("role", "status");
+  const heading = document.createElement("strong");
+  heading.textContent = "Video unavailable";
+  const detail = document.createElement("span");
+  detail.textContent = "The video could not be retrieved securely.";
+  placeholder.append(heading, detail);
+  video.replaceWith(placeholder);
+  if (error) console.warn("ForgeLink artifact video could not be loaded", clean(error?.message || error));
+}
+
+async function hydrateArtifactVideos() {
+  const videos = [...root.querySelectorAll("video[data-artifact-video-id]")].slice(0, 4);
+  const artifactId = clean(currentArtifact?.item?.id);
+  for (const video of videos) {
+    const assetId = clean(video.dataset.artifactVideoId);
+    try {
+      const loaded = await fetchArtifactVideo(artifactId, assetId);
+      if (!video.isConnected) continue;
+      video.src = loaded.dataUrl;
+      video.removeAttribute("data-artifact-video-id");
+      video.load();
+      video.addEventListener("error", () => replaceArtifactVideoWithFallback(video), { once: true });
+    } catch (error) {
+      replaceArtifactVideoWithFallback(video, error);
+    }
+  }
 }
 
 function workflowStatusCopy(status) {
@@ -1345,7 +2097,15 @@ function render(payload, metadata = {}) {
   }
 
   currentAccessRequest = null;
-  const item = payload?.artifact || payload;
+  const privateArtifact = metadata?.["forgelink/artifact"];
+  const providedWorkflow = payload?.workflow || metadata?.["forgelink/workflow"] || null;
+  const item = privateArtifact?.document ? privateArtifact : (payload?.artifact || payload);
+  if (item?.id && !item?.document) {
+    root.innerHTML = '<div class="viewer-state"><div class="artifact-logo artifact-logo-large" role="img" aria-label="ForgeLink"></div>' +
+      '<div class="section-kicker">FORGELINK ARTIFACT</div><h2>Loading ' + esc(item.title || "artifact") + '</h2><p>Hydrating the complete document and its linked workflow…</p></div>';
+    void hydrateArtifact(clean(item.id), payload, metadata);
+    return;
+  }
   const documentValue = item?.document || item;
 
   if (!documentValue?.title) {
@@ -1360,6 +2120,24 @@ function render(payload, metadata = {}) {
     linkedWorkflow = null;
     linkedWorkflowArtifactIdentity = "";
     workflowActionError = "";
+    latestArtifactItem = item;
+    latestArtifactPayload = payload;
+    latestArtifactMetadata = metadata;
+    selectedArtifactRevision = null;
+    selectedArtifactDocument = null;
+    revisionActionError = "";
+  } else if (!selectedArtifactRevision) {
+    latestArtifactItem = item;
+    latestArtifactPayload = payload;
+    latestArtifactMetadata = metadata;
+  } else if (Number(item?.revisions || 0) > Number(latestArtifactItem?.revisions || 0)) {
+    latestArtifactItem = item;
+    latestArtifactPayload = payload;
+    latestArtifactMetadata = metadata;
+  }
+  if (providedWorkflow && clean(providedWorkflow.primaryArtifactId) === clean(item?.id)) {
+    linkedWorkflow = providedWorkflow;
+    linkedWorkflowArtifactIdentity = clean(item?.id);
   }
 
   currentArtifact = { item, documentValue };
@@ -1368,9 +2146,11 @@ function render(payload, metadata = {}) {
   const verifiedAll = verification.length > 0 && passed === verification.length;
   const expandedClass = artifactExpanded ? "is-expanded" : "is-collapsed";
   const toggleLabel = artifactExpanded ? "Collapse artifact" : "View full artifact";
-  const previewHeading = clean(documentValue.sections?.[0]?.title) || "Artifact preview";
+  const naturalHeading = clean(documentValue.content || documentValue.markdown).match(/^##\s+(.+)$/m)?.[1];
+  const previewHeading = clean(documentValue.sections?.[0]?.title) || naturalHeading || "Artifact preview";
   const previewCopy = previewText(documentValue);
-  const sectionCount = Array.isArray(documentValue.sections) ? documentValue.sections.length : 0;
+  const sectionCount = naturalSectionCount(documentValue);
+  const naturalDocument = isNaturalDocument(documentValue);
 
   root.innerHTML = '<div class="artifact-app ' + expandedClass + '" data-expanded="' + String(artifactExpanded) + '"><div class="ambient ambient-one"></div><div class="ambient ambient-two"></div>' +
     '<header class="artifact-hero"><div class="hero-top"><div class="brand"><div class="artifact-logo" role="img" aria-label="ForgeLink"></div><div class="brand-copy"><span class="brand-name">ForgeLink</span><span class="brand-divider"></span><span class="document-kind">' +
@@ -1384,13 +2164,14 @@ function render(payload, metadata = {}) {
     '<div class="hero-content"><div class="hero-eyebrow">FORGELINK ARTIFACT</div><h1>' +
     esc(documentValue.title) + "</h1>" +
     (documentValue.subtitle ? '<p class="hero-subtitle">' + esc(documentValue.subtitle) + "</p>" : "") +
-    '<div class="artifact-context-row"><span>' + sectionCount + " " + (sectionCount === 1 ? "section" : "sections") + '</span><span class="context-dot" aria-hidden="true"></span><span>Revision ' + esc(item?.revisions || 1) + "</span></div>" +
+    (sectionCount > 0 ? '<div class="artifact-context-row"><span>' + sectionCount + " " + (sectionCount === 1 ? "section" : "sections") + '</span></div>' : "") +
     (verification.length ? '<div class="hero-status-row"><div class="hero-status ' + (verifiedAll ? "hero-status-success" : "hero-status-warning") + '">' +
       icon(verifiedAll ? "shield" : "alert") + "<span>" +
       (verifiedAll ? "Verified" : passed + "/" + verification.length + " checks passed") +
       "</span></div></div>" : "") +
     (documentValue.summary ? '<p class="compact-summary">' + esc(documentValue.summary) + "</p>" : "") +
     "</div>" + renderMetadata(documentValue.metadata, item) + "</header>" +
+     renderRevisionHistory(latestArtifactItem || item, selectedArtifactRevision, revisionActionActive, revisionActionError) +
     '<section class="artifact-collapsed-preview" aria-label="Artifact preview"><div class="preview-kicker">PREVIEW</div><h2>' +
     esc(previewHeading) + '</h2><p>' + esc(previewCopy) + '</p><div class="artifact-preview-fade" aria-hidden="true"></div></section>' +
     '<div id="workflow-approval-slot" class="workflow-approval-slot" aria-live="polite"></div>' +
@@ -1399,18 +2180,14 @@ function render(payload, metadata = {}) {
     '<div class="artifact-expanded-content" id="artifact-expanded-content">' +
     (documentValue.summary ? '<section class="executive-card"><div class="executive-accent"></div><div class="executive-header"><div><div class="section-kicker">OVERVIEW</div><h2>Executive Summary</h2></div>' +
       icon("sparkle") + "</div><p>" + esc(documentValue.summary) + "</p></section>" : "") +
-    '<main class="artifact-content">' +
-    renderSections(documentValue.sections) +
+    '<main class="artifact-content' + (naturalDocument ? ' natural-content-host' : '') + '">' +
+    (naturalDocument ? renderNaturalDocument(documentValue) : renderSections(documentValue.sections)) +
     (!((documentValue.sections || []).some((s) => clean(s.title).toLowerCase() === "verification")) ? renderVerification(verification) : "") +
     (!((documentValue.sections || []).some((s) => clean(s.title).toLowerCase() === "evidence")) ? renderEvidence(documentValue.evidence || []) : "") +
     (!((documentValue.sections || []).some((s) => clean(s.title).toLowerCase() === "walkthrough")) ? renderWalkthrough(documentValue.walkthrough) : "") +
     (!((documentValue.sections || []).some((s) => clean(s.title).toLowerCase() === "limitations")) ? renderLimitations(documentValue.limitations || []) : "") +
     "</main>" +
-    '<footer class="artifact-footer"><div class="footer-brand"><span class="footer-logo" aria-hidden="true"></span><span>ForgeLink Artifact Engine</span></div><div class="footer-meta"><span>Schema v' +
-    esc(documentValue.schemaVersion || "1") +
-    '</span><span class="footer-separator">•</span><span>Revision ' + esc(item?.revisions || 1) + "</span>" +
-    (documentValue.generatedAt ? '<span class="footer-separator">•</span><span>' + esc(formatDate(documentValue.generatedAt)) + "</span>" : "") +
-    '</div></footer></div></div>';
+    "</div></div>";
 
   root.querySelector("#toggle-artifact")?.addEventListener("click", () => setArtifactExpanded(!artifactExpanded));
   root.querySelector("#open-app-tab")?.addEventListener("click", (event) => void openArtifactAppView(event.currentTarget));
@@ -1418,9 +2195,15 @@ function render(payload, metadata = {}) {
   root.querySelector("#download-pdf")?.addEventListener("click", (event) => {
     void downloadCurrentArtifact(event.currentTarget);
   });
+  root.querySelectorAll("[data-artifact-revision]").forEach((button) => {
+    button.addEventListener("click", () => void viewArtifactRevision(Number(button.dataset.artifactRevision)));
+  });
+  root.querySelector("#artifact-return-latest")?.addEventListener("click", () => void viewArtifactRevision(Number(latestArtifactItem?.revisions || 1)));
 
   renderWorkflowApproval();
   void refreshLinkedWorkflow();
+  void hydrateArtifactImages();
+  void hydrateArtifactVideos();
   queueHostSizeReport();
 }
 
@@ -1461,7 +2244,7 @@ const app = new App(
 );
 
 app.ontoolresult = (params) => {
-  render(params?.structuredContent, params?._meta);
+  render(params?.structuredContent || toolResultPayload(params), params?._meta);
 };
 
 app.onhostcontextchanged = (params) => {

@@ -54,14 +54,27 @@ function createBuildTarget({ platform, arch, root = process.cwd(), logoSource = 
     path.resolve(root, 'chatgpt-logo.png'),
     path.resolve(root, 'web'),
     path.resolve(root, 'dist-backend', 'backend-entry.mjs'),
+    // Vite may split the backend into sibling runtime chunks. Keep the whole
+    // directory alongside the entry module so its relative imports resolve in
+    // a packaged app.
+    path.resolve(root, 'dist-backend', 'assets'),
     path.resolve(root, 'dist-backend', 'node-pty'),
     path.resolve(root, 'dist-backend', 'node_modules'),
     path.resolve(root, 'desktop', 'artifact-ui-client.bundle.js'),
     path.resolve(root, 'desktop', 'code-review-ui-client.bundle.js'),
     path.resolve(root, 'desktop', 'renderer', 'dist'),
   ];
+  if (targetPlatform === 'win32' || targetPlatform === 'darwin') {
+    extraResource.push(path.resolve(root, 'desktop', 'relay-runtime', 'relay'));
+  }
   if (targetPlatform === 'win32') {
-    extraResource.push(path.resolve(root, 'start-mcp.ps1'), path.resolve(root, 'stop-previous-mcp.ps1'));
+    extraResource.push(
+      path.resolve(root, 'start-mcp.ps1'),
+      path.resolve(root, 'stop-previous-mcp.ps1'),
+      path.resolve(root, 'start-universal-ai-connector.ps1'),
+      path.resolve(root, 'stop-universal-ai-connector.ps1'),
+      path.resolve(root, 'desktop', 'windows-screenshot.ps1'),
+    );
   }
   return {
     platform: targetPlatform,
